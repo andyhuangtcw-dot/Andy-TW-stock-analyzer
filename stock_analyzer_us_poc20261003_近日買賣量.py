@@ -5044,6 +5044,39 @@ def risk_lights_text(R):
              ('已跌破200日線：燈多半是跌勢本身造成，不再是提前預警；VIX>25 時歷史上之後報酬反而較好' if not up else '正常')))
 
 
+# ── 2026-11-28 📐 SPY 趨勢×波動狀態（只提醒）：200日線上下 × 20日實現波動是否在近3年前40% ──
+#   回測 2008–2026（兩段一致）：多頭＋低波動 60日內跌≥10% 約 6～9%（最穩）；空頭＋高波動 之後60日報酬最高（約+5%）但急跌風險也高
+SPY_STATE_TXT = {
+    '多頭＋低波動': ('🟢', '最穩：歷史上60日內跌≥10% 約 6～9%、60日上漲機率約 75%'),
+    '多頭＋高波動': ('🟡', '震盪：60日內跌≥10% 約 15%，報酬仍正常'),
+    '空頭＋低波動': ('🟠', '緩跌：樣本少、兩段結果不一致（2008 年最危險），保守看待'),
+    '空頭＋高波動': ('🔵', '恐慌區：之後60日報酬歷史最高（約 +5%），但60日內再跌≥10% 機率 6～33%；適合分批承接、不重押'),
+}
+
+
+def spy_trend_vol(closes):
+    c = [float(x) for x in closes if x]
+    if len(c) < 600:
+        return None
+    a = np.array(c)
+    r = a[1:] / a[:-1] - 1
+    vol = np.array([r[i - 20:i].std() for i in range(20, len(r) + 1)]) * math.sqrt(252)
+    hist = vol[-757:-1]
+    pct = float((hist < vol[-1]).mean())
+    ma200 = a[-200:].mean()
+    up, hv = a[-1] > ma200, pct > 0.6
+    lab = ('多頭' if up else '空頭') + '＋' + ('高波動' if hv else '低波動')
+    return dict(label=lab, d200=(a[-1] / ma200 - 1) * 100, vol=vol[-1] * 100, pct=pct * 100)
+
+
+def spy_trend_vol_text(x):
+    if not x:
+        return '📐 SPY 趨勢×波動：資料不足'
+    ic, txt = SPY_STATE_TXT.get(x['label'], ('', ''))
+    return (f"📐 SPY 趨勢×波動：{ic} **{x['label']}**（距200日線 {x['d200']:+.1f}%、20日實現波動 {x['vol']:.0f}%＝近3年第 {x['pct']:.0f} 百分位）→ {txt}"
+            "（只提醒，因子選股照常 100%）")
+
+
 def render_market_pred(st, ss, K):
     st.subheader('🔮 大盤預測評分卡（walk-forward 樣本外驗證）')
     st.caption('用 10 年以上的大盤層級指標（' + MP_DESC + '），每半年只用「當時以前」的資料重算各指標權重，預測下半年。'
@@ -6867,7 +6900,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-11-26 修正大盤狀態函式撞名'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-11-28 SPY趨勢×波動狀態'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -7459,8 +7492,9 @@ def render_batch(st, ss, K):
     _rk = _ds(dt.date.today())   # 2026-11-22 大盤狀態（SPY，每天查一次）
     if ss.get('_mkt_regime_day') != _rk:
         try:
-            _bm = fetch_price(BENCHMARK_ID, ss.get('token', '').strip() or ss.get('api_key', '').strip(), 200)
+            _bm = fetch_price(BENCHMARK_ID, ss.get('token', '').strip() or ss.get('api_key', '').strip(), 1250)
             ss['_mkt_regime'] = spy_regime([x['close'] for x in _bm], [x['date'] for x in _bm])
+            ss['_spy_tv'] = spy_trend_vol([x['close'] for x in _bm])   # 2026-11-28 趨勢×波動
         except Exception as _e:  # noqa
             ss['_mkt_regime'] = ('正常', f'SPY 抓取失敗（{str(_e)[:60]}），視為正常')
         ss['_mkt_regime_day'] = _rk
@@ -7479,6 +7513,7 @@ def render_batch(st, ss, K):
                            ('急跌／V反彈期間 **暫停 F≥6 門檻**（崩盤後領漲的常是財報差的股票）' if _reg != '正常' else
                             '⚠️ 多數股票沒有 F 分數（沒勾「💎 財報品質」），**未套用 F≥6 門檻**')))
             st.markdown(risk_lights_text(ss.get('_risk_lights')))
+            st.markdown(spy_trend_vol_text(ss.get('_spy_tv')))
             st.caption('2026-11-20 新做法：台股 B方案那種追短線強勢股在美股無效（強勢股短線反而拉回），美股有效的是中期動能＋財報品質。'
                        '兩段樣本外驗證：20檔 年化約 30%（2017–19）／22%（2022–26），同股票池等權 14%／11%；最大回撤約 −21%／−37%（比大盤深）。'
                        '**每月換一次、20檔等比**（10檔回撤 −43% 太深；依排名加權只在一段有幫助；加 S／W 命中組合篩選兩段都變差）。'
