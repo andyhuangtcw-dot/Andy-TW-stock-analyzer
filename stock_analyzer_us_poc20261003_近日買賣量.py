@@ -5140,33 +5140,53 @@ def spy_trend_vol_text(x):
 #        標的股價用 FMP「未還原分割」收盤（履約價是當時的價格），未來報酬用 FMP 還原股價
 #   Polygon 方案歷史長度：Basic／Starter 2年、Developer 4年、Advanced 全部（2014-06 起）；Basic 每分鐘只能 5 次，實際要付費方案
 # ════════════════════════════════════════════════════════════════════
-PG_BASE = 'https://api.polygon.io'   # Polygon 已改名 Massive，舊網址照常可用
+PG_BASES = ('https://api.polygon.io', 'https://api.massive.com')   # Polygon 已改名 Massive；舊網址連不上時改用新網址
 OPT_R = 0.04
+_PG_RATE = {'per_min': 0, 'lock': threading.Lock(), 'next': 0.0}   # per_min=0 表示不限速（付費方案）
 
 
-def pg_get(path, params, key, tries=5):
-    url = path if path.startswith('http') else PG_BASE + path
+def _pg_throttle():
+    pm = _PG_RATE['per_min']
+    if not pm:
+        return
+    with _PG_RATE['lock']:
+        now = time.time()
+        wait = _PG_RATE['next'] - now
+        _PG_RATE['next'] = max(now, _PG_RATE['next']) + 60.0 / pm
+    if wait > 0:
+        time.sleep(wait)
+
+
+def pg_get(path, params, key, tries=6):
+    """2026-12-02b：錯誤訊息講清楚原因（429＝超過每分鐘次數、401/403＝Key 或方案不含）；全部執行緒共用限速"""
     params = dict(params or {}, apiKey=key)
-    last = None
+    last, n429 = None, 0
     for i in range(tries):
-        try:
-            r = requests.get(url, params=params, timeout=(10, 40))
-            if r.status_code == 429:   # 超過每分鐘上限 → 等一下再試
-                time.sleep(13 * (i + 1))
+        for base in PG_BASES:
+            url = path.replace(PG_BASES[0], base) if path.startswith('http') else base + path
+            _pg_throttle()
+            try:
+                r = requests.get(url, params=params, timeout=(10, 40))
+            except Exception as ex:  # noqa  連線問題 → 換另一個網址
+                last = RuntimeError(f'Polygon 連線失敗（{type(ex).__name__}）')
                 continue
-            j = r.json()
+            try:
+                j = r.json()
+            except Exception:  # noqa
+                j = {}
+            msg = j.get('message') or j.get('error') or j.get('status') or ''
+            if r.status_code == 429:
+                n429 += 1
+                last = RuntimeError(f'Polygon 超過每分鐘次數上限（429）：{msg}。免費 Basic 方案每分鐘只能 5 次，請在上方「方案」選「免費 Basic」')
+                time.sleep(15 * min(n429, 4))
+                break
             if r.status_code in (401, 403):
-                raise RuntimeError(f"Polygon 拒絕（{r.status_code}）：{j.get('message') or j.get('error') or '方案不含此資料或 Key 錯誤'}")
+                raise RuntimeError(f"Polygon 拒絕（{r.status_code}）：{msg or 'Key 錯誤，或你的方案不含這項資料'}")
             if r.status_code >= 400:
-                last = RuntimeError(f"Polygon HTTP {r.status_code}：{j.get('message') or j.get('error') or ''}")
+                last = RuntimeError(f'Polygon HTTP {r.status_code}：{msg}')
                 time.sleep(2 * (i + 1))
-                continue
+                break
             return j
-        except RuntimeError:
-            raise
-        except Exception as ex:  # noqa
-            last = ex
-            time.sleep(2 * (i + 1))
     raise last or RuntimeError('Polygon 連線失敗')
 
 
@@ -5346,6 +5366,9 @@ def render_options_bt(st, ss, K):
     years = c2.selectbox('回測年數', [1, 2, 3, 4], index=1, key='opt_years', help='不能超過你方案的歷史長度')
     step = c3.selectbox('每幾個交易日取樣一次', [5, 10, 20], index=0, key='opt_step')
     workers = c4.number_input('平行數', 1, 16, 6, 1, key='opt_workers')
+    plan = st.radio('Polygon 方案', ['免費 Basic（每分鐘 5 次）', '付費 Starter 以上（不限次數）'], horizontal=True, key='opt_plan',
+                    help='免費方案程式會自動限速成每 12 秒 1 次，跑得很慢；付費方案不限速')
+    _PG_RATE['per_min'] = 5 if plan.startswith('免費') else 0
     if src == '自訂代號':
         txt = st.text_area('代號（逗號或空白分隔；橫斷面排序至少要 15 檔，建議 30 檔以上）',
                            ss.get('opt_custom', 'AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AVGO,AMD,NFLX,COST,JPM,V,MA,UNH,LLY,XOM,HD,PG,KO,'
@@ -5354,8 +5377,10 @@ def render_options_bt(st, ss, K):
     else:
         univ = list({'Nasdaq-100': K['NASDAQ100_LIST'], 'SOX半導體': K['SOX_LIST'], 'S&P 500': K['SP500_LIST']}[src])
     n_s = len(range(0, int(years * 252), int(step)))
-    st.caption(f'共 {len(univ)} 檔；每檔約 {n_s} 個取樣日 → Polygon 約 {int(len(univ) * n_s * 2.2):,} 次、FMP 約 {len(univ) * 2} 次。'
-               '付費方案不限次數，大約每 1,000 次 1～3 分鐘。')
+    _calls = int(len(univ) * n_s * 2.2)
+    st.caption(f'共 {len(univ)} 檔；每檔約 {n_s} 個取樣日 → Polygon 約 {_calls:,} 次、FMP 約 {len(univ) * 2} 次。'
+               + (f'免費方案每分鐘 5 次 → 約需 {_calls / 5 / 60:.1f} 小時（Streamlit 長時間沒動作可能中斷，建議先 1 檔、1 年、每 20 天取樣試跑）。'
+                  if _PG_RATE['per_min'] else '付費方案不限次數，大約每 1,000 次 1～3 分鐘。'))
     if st.button('🧪 開始選擇權訊號回測', key='opt_run', disabled=not (pg_key and fmp)):
         recs, errs, prog = [], [], st.progress(0.0)
         stop = {'fatal': None}
@@ -5366,7 +5391,7 @@ def render_options_bt(st, ss, K):
             try:
                 return s, opt_signals_one(s, fmp, pg_key, years, int(step)), None
             except RuntimeError as ex:   # Key／方案問題 → 停止
-                if 'Polygon 拒絕' in str(ex):
+                if 'Polygon 拒絕' in str(ex) or '429' in str(ex):
                     stop['fatal'] = str(ex)
                 return s, [], str(ex)[:120]
             except Exception as ex:  # noqa
@@ -7231,7 +7256,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-02 選擇權訊號回測（Polygon）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-02b 選擇權回測限速與錯誤說明'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
