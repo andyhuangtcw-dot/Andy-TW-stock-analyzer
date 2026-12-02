@@ -1957,6 +1957,23 @@ def fetch_price(sid, token, days=None, start=None, end=None):
     return out
 
 
+
+def fetch_price_raw_map(sid, token, start, end):
+    """2026-12-02 未還原分割的收盤價與成交量 {日期: (收盤, 成交量)}：長期回測的最低股價／成交金額門檻要用「當時的真實股價」，
+    不然還原分割後的早年股價很低（例：NVDA 2009 年還原後約 $0.2、AAPL 約 $3），會被「最低股價 10 美元」整檔篩掉"""
+    j = fmp_get('/historical-price-eod/non-split-adjusted', dict(symbol=to_fmp_symbol(sid), **{'from': _ds(start), 'to': _ds(end)}), token)
+    rows = j if isinstance(j, list) else (j or {}).get('historical') or []
+    out = {}
+    for r in rows:
+        try:
+            c = float(r.get('adjClose') or r.get('close') or 0)   # 這個端點的欄位名稱是 adjClose，但內容是未還原分割的價格
+            if c > 0:
+                out[str(r['date'])[:10]] = (c, float(r.get('volume') or 0))
+        except Exception:  # noqa
+            pass
+    return out
+
+
 BENCHMARK_ID = 'SPY'
 
 
@@ -3398,6 +3415,12 @@ def run_backtest(token, universe, months_back, include_div, include_sector, min_
                         fq_state['err'] = str(ex_)[:150]
                         if fq_state['ok'] == 0 and fq_state['fail'] >= 20:
                             fq_state['off'] = True
+            raw = None   # 2026-12-02 長期段落（10年前以上）：最低股價／成交金額門檻改用未還原分割的真實股價
+            if off >= 120 and (min_px > 0 or min_liq > 0):
+                try:
+                    raw = fetch_price_raw_map(sid, token, dt.date.fromisoformat(b.date[0]), dt.date.fromisoformat(b.date[-1])) or None
+                except Exception:  # noqa
+                    raw = None
             dvh = fetch_div_hist(sid, token)   # 2026-11-20 含息報酬用
             mch = fetch_mcap_hist(sid, token, _ds(dt.date.fromisoformat(win_start) - dt.timedelta(days=15)),
                                   win_end or None) if include_mcap else []   # 2026-11-20 歷史市值
@@ -3407,11 +3430,16 @@ def run_backtest(token, universe, months_back, include_div, include_sector, min_
                 ds = b.date[e]
                 if ds < win_start or (win_end and ds >= win_end):
                     continue
-                if min_px > 0 and b.close[e] < min_px:
+                _rc = raw.get(ds) if raw else None
+                if min_px > 0 and (_rc[0] if _rc else b.close[e]) < min_px:
                     continue
                 if min_liq > 0:
                     s0 = max(0, e - 19)
-                    liq = sum(b.close[k] * b.volume[k] for k in range(s0, e + 1)) / (e + 1 - s0)
+                    if raw:
+                        _rv = [raw.get(b.date[k]) for k in range(s0, e + 1)]
+                        liq = sum(x[0] * x[1] for x in _rv if x) / max(1, sum(1 for x in _rv if x))
+                    else:
+                        liq = sum(b.close[k] * b.volume[k] for k in range(s0, e + 1)) / (e + 1 - s0)
                     if liq < min_liq:
                         continue
                 ex = {'sector_bm': sector_bm}
@@ -3439,6 +3467,10 @@ def run_backtest(token, universe, months_back, include_div, include_sector, min_
                 row['entryClose'] = ec
                 _s0 = max(0, e - 19)   # 2026-11-20 近20日平均成交金額（百萬美元），測成交量縮小股票池用
                 row['dv20'] = sum(b.close[k] * b.volume[k] for k in range(_s0, e + 1)) / (e + 1 - _s0) / 1e6
+                if raw:   # 2026-12-02 長期段落：當時的真實股價與成交金額
+                    row['rawClose'] = _rc[0] if _rc else None
+                    _rv = [raw.get(b.date[k]) for k in range(_s0, e + 1)]
+                    row['dv20'] = sum(x[0] * x[1] for x in _rv if x) / max(1, sum(1 for x in _rv if x)) / 1e6
                 row['entryOpen'] = b.open[e]   # 2026-11-20 隔日開盤成交回測用（下一列的 entryOpen＝隔天開盤）
                 row['mcap'] = mcap_asof(mch, ds) if mch else None   # 2026-11-20 當天市值（十億美元）
                 row['divEx'] = dvh.get(ds, 0.0)   # 2026-11-20 當天除息的每股現金股利（含息報酬＝(收盤＋股利)/前收）
@@ -6923,7 +6955,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-01 回測延伸到2008'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-02 長期回測用未還原股價篩選'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
