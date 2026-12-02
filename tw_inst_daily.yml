@@ -1,0 +1,26 @@
+name: 台股三大法人日報
+on:
+  schedule:
+    - cron: '0 10 * * 1-5'     # 台北時間 週一～週五 18:00（UTC 10:00）；GitHub 排程常會延遲 5～30 分鐘
+  workflow_dispatch:            # 可在 Actions 頁面手動按「Run workflow」測試
+    inputs:
+      force:
+        description: '非交易日也寄最新一天（測試用）'
+        default: '1'
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests pandas openpyxl
+      - run: python tw_inst_daily.py
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          FORCE_SEND: ${{ github.event.inputs.force }}
