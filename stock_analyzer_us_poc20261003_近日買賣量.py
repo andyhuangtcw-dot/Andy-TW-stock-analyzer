@@ -5191,20 +5191,34 @@ def pg_get(path, params, key, tries=6):
 
 
 def pg_contracts(under, as_of, exp_from, exp_to, k_lo, k_hi, key):
-    """某天（as_of）存在的選擇權合約：到期日介於 exp_from～exp_to、履約價介於 k_lo～k_hi"""
-    p = {'underlying_ticker': under, 'as_of': as_of, 'expiration_date.gte': exp_from, 'expiration_date.lte': exp_to,
-         'strike_price.gte': round(k_lo, 2), 'strike_price.lte': round(k_hi, 2), 'limit': 1000}
-    if exp_to < dt.date.today().isoformat():
-        p['expired'] = 'true'
-    out, j = [], pg_get('/v3/reference/options/contracts', p, key)
-    for _ in range(10):
-        out += j.get('results') or []
-        nxt = j.get('next_url')
-        if not nxt:
-            break
-        j = pg_get(nxt, {}, key)
-    return [dict(t=c['ticker'], k=float(c['strike_price']), exp=c['expiration_date'], typ=c['contract_type']) for c in out
-            if c.get('ticker') and c.get('strike_price') and c.get('expiration_date') and c.get('contract_type') in ('call', 'put')]
+    """某天（as_of）存在的選擇權合約：到期日介於 exp_from～exp_to、履約價介於 k_lo～k_hi
+    2026-12-02c：已到期合約要加 expired=true；有的方案「expired＋as_of」一起用會回空 → 依序改用其他組合；到期區間跨今天時兩種都查"""
+    base = {'underlying_ticker': under, 'expiration_date.gte': exp_from, 'expiration_date.lte': exp_to,
+            'strike_price.gte': round(k_lo, 2), 'strike_price.lte': round(k_hi, 2), 'limit': 1000}
+    today = dt.date.today().isoformat()
+    tries = []
+    if exp_from < today:   # 有已到期的
+        tries += [dict(base, expired='true', as_of=as_of), dict(base, expired='true')]
+    if exp_to >= today:    # 有還沒到期的
+        tries += [dict(base, as_of=as_of), dict(base)]
+    seen, out = set(), []
+    for p in tries:
+        j = pg_get('/v3/reference/options/contracts', p, key)
+        got = []
+        for _ in range(10):
+            got += j.get('results') or []
+            nxt = j.get('next_url')
+            if not nxt:
+                break
+            j = pg_get(nxt, {}, key)
+        for c in got:
+            t = c.get('ticker')
+            if t and t not in seen and c.get('strike_price') and c.get('expiration_date') and c.get('contract_type') in ('call', 'put'):
+                seen.add(t)
+                out.append(dict(t=t, k=float(c['strike_price']), exp=c['expiration_date'], typ=c['contract_type']))
+        if got and p.get('expired') == 'true' and 'as_of' in p:
+            tries = [x for x in tries if not (x.get('expired') == 'true' and 'as_of' not in x)]   # 已成功就不用再查一次
+    return out
 
 
 def pg_opt_bars(opt_ticker, d_from, d_to, key):
@@ -5278,6 +5292,7 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
         except Exception:  # noqa
             continue
         if not cons:
+            _OPT_SKIP['無合約'] = _OPT_SKIP.get('無合約', 0) + 1
             continue
         exps = sorted({c['exp'] for c in cons}, key=lambda e: abs((dt.date.fromisoformat(e) - d0).days - dte_target))
         exp = exps[0]
@@ -5317,6 +5332,9 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
             rec[f'ret{h}d'] = (closes[alld[i + h]] / closes[d] - 1) * 100 if i + h < len(alld) else None
         out.append(rec)
     return out
+
+
+_OPT_SKIP = {}
 
 
 OPT_SIGNALS = [('cpiv', '買賣權IV差（買權−賣權）', +1), ('skew', '偏斜（價外賣權IV−價平買權IV）', -1), ('ivAtm', '價平IV', 0),
@@ -5407,6 +5425,9 @@ def render_options_bt(st, ss, K):
                 prog.progress(i / len(univ), text=f'🧪 {i}/{len(univ)}（{s}）　已取得 {len(recs):,} 筆')
         if stop['fatal']:
             st.error('❌ ' + stop['fatal'])
+        if _OPT_SKIP.get('無合約'):
+            st.warning(f"⚠️ 有 {_OPT_SKIP['無合約']} 個取樣日查不到選擇權合約（可能超過方案的歷史長度，或方案不含已到期合約）")
+        _OPT_SKIP.clear()
         ss['_opt_df'] = pd.DataFrame(recs) if recs else None
         ss['_opt_errs'] = errs
     if not pg_key:
@@ -7256,7 +7277,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-02b 選擇權回測限速與錯誤說明'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-02c 選擇權回測補抓已到期合約'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
