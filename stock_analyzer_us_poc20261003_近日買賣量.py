@@ -5334,6 +5334,113 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
     return out
 
 
+OPT_CKPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'opt_ckpt_us.csv.gz')   # 2026-12-02d 選擇權回測伺服器端進度
+
+
+def opt_ckpt_save(df, done, params):
+    """存伺服器進度（csv.gz＋meta），回傳 gz bytes 給下載按鈕"""
+    import gzip
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode='wb') as gz:
+        gz.write(df.to_csv(index=False).encode('utf-8'))
+    data = buf.getvalue()
+    try:
+        with open(OPT_CKPT_FILE, 'wb') as fh:
+            fh.write(data)
+        with open(OPT_CKPT_FILE + '.meta', 'w', encoding='utf-8') as fh:
+            json.dump(dict(params, time=dt.datetime.now().strftime('%m/%d %H:%M'), done=sorted(done), n_done=len(done), n_rec=len(df)), fh)
+    except Exception:  # noqa
+        pass
+    return data
+
+
+def opt_ckpt_meta():
+    try:
+        if os.path.exists(OPT_CKPT_FILE):
+            with open(OPT_CKPT_FILE + '.meta', 'r', encoding='utf-8') as fh:
+                return json.load(fh)
+    except Exception:  # noqa
+        pass
+    return None
+
+
+def _read_first(path):
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except Exception:  # noqa
+        return None
+
+
+def storage_capacity_report(target_mb=200):
+    """2026-12-02d 伺服器容量測試：磁碟剩餘、記憶體上限／目前用量、實際寫入速度；估算可存的選擇權紀錄筆數"""
+    import shutil
+    lines = []
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    for nm, pth in (('App 資料夾', app_dir), ('/tmp', '/tmp')):
+        try:
+            u = shutil.disk_usage(pth)
+            lines.append(f'- 💽 {nm}：總共 {u.total / 1e9:.1f} GB、剩 **{u.free / 1e9:.1f} GB**')
+        except Exception as ex:  # noqa
+            lines.append(f'- 💽 {nm}：無法讀取（{ex}）')
+    mem = {}
+    for ln in (_read_first('/proc/meminfo') or '').splitlines():
+        k, _, v = ln.partition(':')
+        if k in ('MemTotal', 'MemAvailable'):
+            mem[k] = int(v.split()[0]) * 1024
+    lim = _read_first('/sys/fs/cgroup/memory.max') or _read_first('/sys/fs/cgroup/memory/memory.limit_in_bytes')
+    lim = int(lim) if lim and lim.isdigit() and int(lim) < 1 << 60 else None
+    used_cg = _read_first('/sys/fs/cgroup/memory.current') or _read_first('/sys/fs/cgroup/memory/memory.usage_in_bytes')
+    rss = None
+    for ln in (_read_first('/proc/self/status') or '').splitlines():
+        if ln.startswith('VmRSS:'):
+            rss = int(ln.split()[1]) * 1024
+    cap = lim or mem.get('MemTotal')
+    lines.append(f"- 🧠 記憶體上限：**{(cap or 0) / 1e9:.2f} GB**（{'容器限制' if lim else '整台機器'}）；"
+                 f"App 目前用 {(int(used_cg) if used_cg and used_cg.isdigit() else rss or 0) / 1e9:.2f} GB；機器可用 {mem.get('MemAvailable', 0) / 1e9:.2f} GB")
+    # 實際寫入測試
+    test = os.path.join(app_dir, '_cap_test.bin')
+    chunk = os.urandom(1 << 20)
+    written, t0, err = 0, time.time(), None
+    try:
+        with open(test, 'wb') as fh:
+            for _ in range(int(target_mb)):
+                fh.write(chunk)
+                written += 1
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception as ex:  # noqa
+        err = ex
+    dt_w = max(1e-6, time.time() - t0)
+    try:
+        os.remove(test)
+    except Exception:  # noqa
+        pass
+    lines.append(f"- ✍️ 實際寫入 {written} MB（{written / dt_w:.0f} MB/秒）" + (f'，**在 {written} MB 時失敗**：{err}' if err else '，成功並已刪除'))
+    # 估算：一筆選擇權紀錄約 26 欄
+    rnd = np.random.default_rng(0)
+    n_s = 5000
+    sample = pd.DataFrame({'evalDate': pd.date_range('2020-01-01', periods=n_s).strftime('%Y-%m-%d'),
+                           'stockId': rnd.choice(['AAPL', 'MSFT', 'NVDA', 'AMZN', 'META'], n_s), 'exp': '2026-01-30'})
+    for c in ('S', 'K_atm', 'K_otm', 'pxC', 'pxP', 'pxPotm', 'ivC', 'ivP', 'ivPotm', 'cpiv', 'ivAtm', 'skew', 'pcVolAtm',
+              'ret5d', 'ret10d', 'ret20d', 'd_cpiv', 'd_skew', 'd_ivAtm'):
+        sample[c] = rnd.normal(0, 1, n_s)
+    for c in ('dte', 'volC', 'volP', 'volPotm'):
+        sample[c] = rnd.integers(0, 50000, n_s)
+    import gzip
+    b_csv = len(sample.to_csv(index=False).encode()) / n_s
+    b_gz = len(gzip.compress(sample.to_csv(index=False).encode())) / n_s
+    b_mem = sample.memory_usage(deep=True).sum() / n_s
+    free_mem = (cap or 0) - (int(used_cg) if used_cg and used_cg.isdigit() else rss or 0)
+    lines.append(f'- 📏 每筆選擇權紀錄：記憶體約 {b_mem:.0f} bytes、CSV 約 {b_csv:.0f} bytes、壓縮後約 {b_gz:.0f} bytes')
+    if free_mem > 0:
+        lines.append(f'- 📦 估計還能放：記憶體約 **{free_mem * 0.5 / b_mem / 1e6:.1f} 百萬筆**（保留一半給程式本身）；'
+                     f'下載進度檔 100 萬筆約 {1e6 * b_gz / 1e6:.0f} MB')
+    lines.append('- 參考：40 檔×2年×每5日 ≈ 4,000 筆；500 檔×4年×每5日 ≈ 10 萬筆，都遠低於上限。'
+                 'Streamlit Cloud 重開機會清掉伺服器上的檔案，長時間回測要靠「💾 下載進度檔」')
+    return '\n'.join(lines)
+
+
 _OPT_SKIP = {}
 
 
@@ -5399,7 +5506,44 @@ def render_options_bt(st, ss, K):
     st.caption(f'共 {len(univ)} 檔；每檔約 {n_s} 個取樣日 → Polygon 約 {_calls:,} 次、FMP 約 {len(univ) * 2} 次。'
                + (f'免費方案每分鐘 5 次 → 約需 {_calls / 5 / 60:.1f} 小時（Streamlit 長時間沒動作可能中斷，建議先 1 檔、1 年、每 20 天取樣試跑）。'
                   if _PG_RATE['per_min'] else '付費方案不限次數，大約每 1,000 次 1～3 分鐘。'))
+    # ── 2026-12-02d 分段＋自動存進度＋接續 ──
+    cs1, cs2, cs3 = st.columns(3)
+    seg_n = cs1.number_input('每段檔數', 1, 600, 10, 1, key='opt_segn', help='每跑完一段就自動存進度（伺服器＋可下載），App 中斷時從進度檔接續')
+    n_seg = max(1, math.ceil(len(univ) / seg_n))
+    seg_pick = cs2.selectbox('要跑哪幾段', ['全部（依序，已完成的自動略過）'] + [f'只跑第 {i + 1} 段（第 {i * seg_n + 1}～{min(len(univ), (i + 1) * seg_n)} 檔）' for i in range(n_seg)],
+                             key='opt_segpick')
+    ups = cs3.file_uploader('📂 從進度檔接續／合併（可多選）', type=['gz', 'csv'], key='opt_resume', accept_multiple_files=True)
+    meta = opt_ckpt_meta()
+    use_srv = False
+    if meta:
+        use_srv = st.checkbox(f"♻️ 接續伺服器上的進度（{meta.get('time')}，{meta.get('n_done', 0)} 檔、{meta.get('n_rec', 0):,} 筆；"
+                              f"參數 {meta.get('years')} 年／每 {meta.get('step')} 日）", value=True, key='opt_use_srv')
+    dl_box = st.empty()
     if st.button('🧪 開始選擇權訊號回測', key='opt_run', disabled=not (pg_key and fmp)):
+        # 先載入既有進度
+        prev, done = [], set()
+        if use_srv and meta:
+            try:
+                prev.append(pd.read_csv(OPT_CKPT_FILE))
+                done |= set(meta.get('done') or [])
+            except Exception as ex:  # noqa
+                st.warning(f'伺服器進度讀取失敗：{ex}')
+        for f in ups or []:
+            try:
+                x = pd.read_csv(io.BytesIO(f.getvalue()), compression='gzip' if f.name.endswith('.gz') else None)
+                prev.append(x)
+                done |= set(x.stockId.astype(str))
+            except Exception as ex:  # noqa
+                st.warning(f'{f.name} 讀取失敗：{ex}')
+        old = pd.concat(prev, ignore_index=True).drop_duplicates(['evalDate', 'stockId']) if prev else pd.DataFrame()
+        if len(old) and meta and use_srv and (meta.get('years') != years or meta.get('step') != int(step)):
+            st.warning('⚠️ 這次的年數／取樣間隔跟進度檔不同，會直接合併（分析仍可用，但取樣密度不一致）')
+        if seg_pick.startswith('全部'):
+            todo = [x for x in univ if x not in done]
+        else:
+            k = int(re.search(r'第 (\d+) 段', seg_pick).group(1)) - 1
+            todo = [x for x in univ[k * seg_n:(k + 1) * seg_n] if x not in done]
+        st.info(f'已完成 {len(done)} 檔（{len(old):,} 筆）會略過；這次要跑 {len(todo)} 檔')
         recs, errs, prog = [], [], st.progress(0.0)
         stop = {'fatal': None}
 
@@ -5415,21 +5559,41 @@ def render_options_bt(st, ss, K):
             except Exception as ex:  # noqa
                 return s, [], str(ex)[:120]
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        with ThreadPoolExecutor(max_workers=int(workers)) as ex_:
-            futs = [ex_.submit(job, s) for s in univ]
-            for i, f in enumerate(as_completed(futs), 1):
-                s, r, e = f.result()
-                recs += r
-                if e:
-                    errs.append(f'{s}：{e}')
-                prog.progress(i / len(univ), text=f'🧪 {i}/{len(univ)}（{s}）　已取得 {len(recs):,} 筆')
+        n_ok = 0
+        for b0 in range(0, len(todo), int(seg_n)):
+            batch = todo[b0:b0 + int(seg_n)]
+            with ThreadPoolExecutor(max_workers=int(workers)) as ex_:
+                futs = [ex_.submit(job, s) for s in batch]
+                for f in as_completed(futs):
+                    s_, r, e = f.result()
+                    recs += r
+                    n_ok += 1
+                    if e:
+                        errs.append(f'{s_}：{e}')
+                    elif not stop['fatal']:
+                        done.add(s_)
+                    prog.progress(n_ok / max(1, len(todo)), text=f'🧪 {n_ok}/{len(todo)}（{s_}）　這次已取得 {len(recs):,} 筆')
+            # 每段結束：存伺服器＋更新下載按鈕
+            allf = pd.concat([old, pd.DataFrame(recs)], ignore_index=True) if recs else old
+            data = opt_ckpt_save(allf, done, dict(years=years, step=int(step), univ=len(univ)))
+            dl_box.download_button(f'💾 下載進度檔（{len(done)}/{len(univ)} 檔、{len(allf):,} 筆，{len(data) / 1e6:.1f} MB）', data,
+                                   file_name=f'選擇權訊號進度_{len(done)}of{len(univ)}_{dt.date.today()}.csv.gz', mime='application/gzip',
+                                   key=f'opt_ckdl_{b0}', on_click='ignore')
+            if stop['fatal']:
+                break
         if stop['fatal']:
-            st.error('❌ ' + stop['fatal'])
+            st.error('❌ ' + stop['fatal'] + '（已完成的部分有存進度，修正後勾「接續」再按開始）')
         if _OPT_SKIP.get('無合約'):
             st.warning(f"⚠️ 有 {_OPT_SKIP['無合約']} 個取樣日查不到選擇權合約（可能超過方案的歷史長度，或方案不含已到期合約）")
         _OPT_SKIP.clear()
-        ss['_opt_df'] = pd.DataFrame(recs) if recs else None
+        allf = pd.concat([old, pd.DataFrame(recs)], ignore_index=True) if recs else old
+        ss['_opt_df'] = allf if len(allf) else None
         ss['_opt_errs'] = errs
+    with st.expander('🧰 測試伺服器儲存容量／記憶體', expanded=False):
+        st.caption('看這台 Streamlit 伺服器的磁碟空間、記憶體上限，並實際寫入測試檔（寫完立刻刪除），估算選擇權紀錄最多能存多少筆。')
+        tgt = st.selectbox('實際寫入測試大小', [50, 200, 500, 1000], index=1, key='opt_cap_mb', format_func=lambda x: f'{x} MB')
+        if st.button('🧰 開始測試', key='opt_cap_run'):
+            st.markdown(storage_capacity_report(tgt))
     if not pg_key:
         st.info('側欄「Polygon（Massive）API Key」填入後才能執行。')
     df = ss.get('_opt_df')
@@ -7277,7 +7441,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-02c 選擇權回測補抓已到期合約'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-02d 選擇權回測分段存檔＋容量測試'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
