@@ -5132,7 +5132,283 @@ def spy_trend_vol_text(x):
             "（只提醒，因子選股照常 100%）")
 
 
+# ════════════════════════════════════════════════════════════════════
+# 2026-12-02 🧪 選擇權訊號回測（Polygon.io／Massive API）
+#   研究依據：買賣權隱含波動率差 CPIV（Cremers & Weinbaum 2010，高→之後報酬較高）、
+#            偏斜 Skew＝價外賣權IV−價平買權IV（Xing, Zhang & Zhao 2010，偏斜越陡→之後越弱）
+#   做法：每 N 個交易日取一次，選距到期約30天的到期日，價平買權／價平賣權／約92%價外賣權，用收盤價反推 IV；
+#        標的股價用 FMP「未還原分割」收盤（履約價是當時的價格），未來報酬用 FMP 還原股價
+#   Polygon 方案歷史長度：Basic／Starter 2年、Developer 4年、Advanced 全部（2014-06 起）；Basic 每分鐘只能 5 次，實際要付費方案
+# ════════════════════════════════════════════════════════════════════
+PG_BASE = 'https://api.polygon.io'   # Polygon 已改名 Massive，舊網址照常可用
+OPT_R = 0.04
+
+
+def pg_get(path, params, key, tries=5):
+    url = path if path.startswith('http') else PG_BASE + path
+    params = dict(params or {}, apiKey=key)
+    last = None
+    for i in range(tries):
+        try:
+            r = requests.get(url, params=params, timeout=(10, 40))
+            if r.status_code == 429:   # 超過每分鐘上限 → 等一下再試
+                time.sleep(13 * (i + 1))
+                continue
+            j = r.json()
+            if r.status_code in (401, 403):
+                raise RuntimeError(f"Polygon 拒絕（{r.status_code}）：{j.get('message') or j.get('error') or '方案不含此資料或 Key 錯誤'}")
+            if r.status_code >= 400:
+                last = RuntimeError(f"Polygon HTTP {r.status_code}：{j.get('message') or j.get('error') or ''}")
+                time.sleep(2 * (i + 1))
+                continue
+            return j
+        except RuntimeError:
+            raise
+        except Exception as ex:  # noqa
+            last = ex
+            time.sleep(2 * (i + 1))
+    raise last or RuntimeError('Polygon 連線失敗')
+
+
+def pg_contracts(under, as_of, exp_from, exp_to, k_lo, k_hi, key):
+    """某天（as_of）存在的選擇權合約：到期日介於 exp_from～exp_to、履約價介於 k_lo～k_hi"""
+    p = {'underlying_ticker': under, 'as_of': as_of, 'expiration_date.gte': exp_from, 'expiration_date.lte': exp_to,
+         'strike_price.gte': round(k_lo, 2), 'strike_price.lte': round(k_hi, 2), 'limit': 1000}
+    if exp_to < dt.date.today().isoformat():
+        p['expired'] = 'true'
+    out, j = [], pg_get('/v3/reference/options/contracts', p, key)
+    for _ in range(10):
+        out += j.get('results') or []
+        nxt = j.get('next_url')
+        if not nxt:
+            break
+        j = pg_get(nxt, {}, key)
+    return [dict(t=c['ticker'], k=float(c['strike_price']), exp=c['expiration_date'], typ=c['contract_type']) for c in out
+            if c.get('ticker') and c.get('strike_price') and c.get('expiration_date') and c.get('contract_type') in ('call', 'put')]
+
+
+def pg_opt_bars(opt_ticker, d_from, d_to, key):
+    """選擇權日K → {日期: (收盤, 成交量)}；adjusted=false（履約價與權利金都是當時的數字）"""
+    j = pg_get(f'/v2/aggs/ticker/{opt_ticker}/range/1/day/{d_from}/{d_to}', {'adjusted': 'false', 'limit': 5000}, key)
+    out = {}
+    for r in j.get('results') or []:
+        try:
+            d = dt.datetime.utcfromtimestamp(r['t'] / 1000).date().isoformat()
+            out[d] = (float(r['c']), float(r.get('v') or 0))
+        except Exception:  # noqa
+            pass
+    return out
+
+
+def _bs_price(S, K, T, sig, typ, r=OPT_R):
+    from math import log, sqrt, exp, erf
+    N = lambda x: 0.5 * (1 + erf(x / sqrt(2)))   # noqa
+    d1 = (log(S / K) + (r + sig * sig / 2) * T) / (sig * sqrt(T))
+    d2 = d1 - sig * sqrt(T)
+    if typ == 'call':
+        return S * N(d1) - K * exp(-r * T) * N(d2)
+    return K * exp(-r * T) * N(-d2) - S * N(-d1)
+
+
+def bs_iv(price, S, K, T, typ, r=OPT_R):
+    """用權利金反推隱含波動率（二分法）；權利金低於內含價值或資料不合理回 None"""
+    try:
+        if not (price and S and K and T) or price <= 0 or T <= 0:
+            return None
+        intrinsic = max(0.0, (S - K * math.exp(-r * T)) if typ == 'call' else (K * math.exp(-r * T) - S))
+        if price <= intrinsic + 1e-6:
+            return None
+        lo, hi = 0.01, 5.0
+        if _bs_price(S, K, T, hi, typ, r) < price:
+            return None
+        for _ in range(60):
+            m = (lo + hi) / 2
+            if _bs_price(S, K, T, m, typ, r) > price:
+                hi = m
+            else:
+                lo = m
+        return (lo + hi) / 2
+    except Exception:  # noqa
+        return None
+
+
+def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
+    """單一股票：每 step 個交易日算一次選擇權訊號 → [dict]"""
+    end = dt.date.today()
+    start = end - dt.timedelta(days=int(years * 365) + 5)
+    adj = fetch_price(sid, fmp_token, start=start - dt.timedelta(days=10))
+    raw = fetch_price_raw_map(sid, fmp_token, start - dt.timedelta(days=10), end)
+    dates = [r['date'] for r in adj if r['date'] >= start.isoformat()]
+    if not dates:
+        return []
+    closes = {r['date']: r['close'] for r in adj}
+    idx = {d: i for i, d in enumerate(r['date'] for r in adj)}
+    alld = [r['date'] for r in adj]
+    bars_cache, out, prev = {}, [], {}
+    for d in dates[::step]:
+        S = (raw.get(d) or (None,))[0]
+        if not S:
+            continue
+        d0 = dt.date.fromisoformat(d)
+        try:
+            cons = pg_contracts(sid, d, (d0 + dt.timedelta(days=dte_target - 12)).isoformat(),
+                                (d0 + dt.timedelta(days=dte_target + 25)).isoformat(), S * 0.82, S * 1.12, pg_key)
+        except RuntimeError:
+            raise
+        except Exception:  # noqa
+            continue
+        if not cons:
+            continue
+        exps = sorted({c['exp'] for c in cons}, key=lambda e: abs((dt.date.fromisoformat(e) - d0).days - dte_target))
+        exp = exps[0]
+        T = (dt.date.fromisoformat(exp) - d0).days / 365
+        calls = [c for c in cons if c['exp'] == exp and c['typ'] == 'call']
+        puts = [c for c in cons if c['exp'] == exp and c['typ'] == 'put']
+        if not calls or not puts:
+            continue
+        c_atm = min(calls, key=lambda c: abs(c['k'] - S))
+        p_atm = min(puts, key=lambda c: abs(c['k'] - c_atm['k']))
+        p_otm = min(puts, key=lambda c: abs(c['k'] - 0.92 * S))
+        rec = dict(evalDate=d, stockId=sid, S=S, dte=round(T * 365), exp=exp, K_atm=c_atm['k'], K_otm=p_otm['k'])
+        for nm, c in (('C', c_atm), ('P', p_atm), ('Potm', p_otm)):
+            if c['t'] not in bars_cache:
+                try:
+                    bars_cache[c['t']] = pg_opt_bars(c['t'], d, exp, pg_key)
+                except RuntimeError:
+                    raise
+                except Exception:  # noqa
+                    bars_cache[c['t']] = {}
+            px, vol = bars_cache[c['t']].get(d, (None, 0))
+            rec[f'px{nm}'], rec[f'vol{nm}'] = px, vol
+            rec[f'iv{nm}'] = bs_iv(px, S, c['k'], T, 'call' if nm == 'C' else 'put') if px else None
+        if rec['ivC'] and rec['ivP']:
+            rec['cpiv'] = rec['ivC'] - rec['ivP']
+            rec['ivAtm'] = (rec['ivC'] + rec['ivP']) / 2
+        if rec['ivC'] and rec.get('ivPotm') and abs(p_otm['k'] / S - 0.92) < 0.06:
+            rec['skew'] = rec['ivPotm'] - rec['ivC']
+        if rec['volC']:
+            rec['pcVolAtm'] = (rec['volP'] or 0) / rec['volC']
+        for k in ('cpiv', 'skew', 'ivAtm'):   # 跟上一次取樣比的變化
+            if rec.get(k) is not None and prev.get(k) is not None:
+                rec[f'd_{k}'] = rec[k] - prev[k]
+        prev = {k: rec.get(k) for k in ('cpiv', 'skew', 'ivAtm')}
+        i = idx[d]
+        for h in (5, 10, 20):
+            rec[f'ret{h}d'] = (closes[alld[i + h]] / closes[d] - 1) * 100 if i + h < len(alld) else None
+        out.append(rec)
+    return out
+
+
+OPT_SIGNALS = [('cpiv', '買賣權IV差（買權−賣權）', +1), ('skew', '偏斜（價外賣權IV−價平買權IV）', -1), ('ivAtm', '價平IV', 0),
+               ('d_cpiv', 'IV差變化', +1), ('d_skew', '偏斜變化', -1), ('d_ivAtm', '價平IV變化', 0), ('pcVolAtm', '價平P/C成交量比', -1)]
+
+
+def opt_analyze(df, min_n=15):
+    """每個取樣日橫斷面排序：前20%－後20% 的未來超額報酬（相對當天全部樣本平均）；t 值用各日差值計算；另外分前後兩半看穩不穩"""
+    rows = []
+    df = df.copy()
+    for h in (5, 10, 20):
+        df[f'x{h}'] = df[f'ret{h}d'] - df.groupby('evalDate')[f'ret{h}d'].transform('mean')
+    dates = sorted(df.evalDate.unique())
+    mid = dates[len(dates) // 2] if dates else ''
+    for k, nm, exp_sign in OPT_SIGNALS:
+        if k not in df:
+            continue
+        res = {'訊號': nm, '研究預期': {1: '高→漲', -1: '高→跌', 0: '—'}[exp_sign]}
+        for h in (5, 20):
+            diffs = []
+            for d, g in df.dropna(subset=[k, f'x{h}']).groupby('evalDate'):
+                if len(g) < min_n:
+                    continue
+                q = g[k].rank(pct=True)
+                diffs.append((d, g.loc[q >= 0.8, f'x{h}'].mean() - g.loc[q <= 0.2, f'x{h}'].mean()))
+            s = pd.Series({d: v for d, v in diffs}).dropna()
+            if len(s) < 5:
+                continue
+            t = s.mean() / (s.std() / math.sqrt(len(s))) if s.std() > 0 else None
+            res[f'{h}日 高組−低組%'] = round(s.mean(), 2)
+            res[f'{h}日 t值'] = round(t, 2) if t is not None else None
+            res[f'{h}日 前半'] = round(s[s.index < mid].mean(), 2)
+            res[f'{h}日 後半'] = round(s[s.index >= mid].mean(), 2)
+            res['取樣日數'] = len(s)
+        rows.append(res)
+    return pd.DataFrame(rows)
+
+
+def render_options_bt(st, ss, K):
+    st.markdown('#### 🧪 選擇權訊號回測（Polygon.io／Massive）')
+    st.caption('用歷史選擇權權利金反推隱含波動率，測「買賣權IV差」「偏斜」「價平IV」與它們的變化，能不能預測股價之後 5／10／20 天的表現。'
+               '需要側欄填 Polygon API Key；方案歷史長度：Basic／Starter 2年、Developer 4年、Advanced 全部。Basic 免費方案每分鐘只能 5 次，實際要付費方案。')
+    pg_key = (ss.get('polygon_key') or '').strip()
+    fmp = (ss.get('token') or '').strip()
+    c1, c2, c3, c4 = st.columns(4)
+    src = c1.selectbox('股票池', ['自訂代號', 'Nasdaq-100', 'SOX半導體', 'S&P 500'], key='opt_univ')
+    years = c2.selectbox('回測年數', [1, 2, 3, 4], index=1, key='opt_years', help='不能超過你方案的歷史長度')
+    step = c3.selectbox('每幾個交易日取樣一次', [5, 10, 20], index=0, key='opt_step')
+    workers = c4.number_input('平行數', 1, 16, 6, 1, key='opt_workers')
+    if src == '自訂代號':
+        txt = st.text_area('代號（逗號或空白分隔；橫斷面排序至少要 15 檔，建議 30 檔以上）',
+                           ss.get('opt_custom', 'AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AVGO,AMD,NFLX,COST,JPM,V,MA,UNH,LLY,XOM,HD,PG,KO,'
+                                                 'PEP,ORCL,CRM,ADBE,INTC,QCOM,MU,TXN,AMAT,LRCX,BA,CAT,GS,MS,WMT,DIS,NKE,PYPL,UBER,PLTR'), key='opt_custom')
+        univ = [x.strip().upper() for x in re.split(r'[,\s]+', txt) if x.strip()]
+    else:
+        univ = list({'Nasdaq-100': K['NASDAQ100_LIST'], 'SOX半導體': K['SOX_LIST'], 'S&P 500': K['SP500_LIST']}[src])
+    n_s = len(range(0, int(years * 252), int(step)))
+    st.caption(f'共 {len(univ)} 檔；每檔約 {n_s} 個取樣日 → Polygon 約 {int(len(univ) * n_s * 2.2):,} 次、FMP 約 {len(univ) * 2} 次。'
+               '付費方案不限次數，大約每 1,000 次 1～3 分鐘。')
+    if st.button('🧪 開始選擇權訊號回測', key='opt_run', disabled=not (pg_key and fmp)):
+        recs, errs, prog = [], [], st.progress(0.0)
+        stop = {'fatal': None}
+
+        def job(s):
+            if stop['fatal']:
+                return s, [], None
+            try:
+                return s, opt_signals_one(s, fmp, pg_key, years, int(step)), None
+            except RuntimeError as ex:   # Key／方案問題 → 停止
+                if 'Polygon 拒絕' in str(ex):
+                    stop['fatal'] = str(ex)
+                return s, [], str(ex)[:120]
+            except Exception as ex:  # noqa
+                return s, [], str(ex)[:120]
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        with ThreadPoolExecutor(max_workers=int(workers)) as ex_:
+            futs = [ex_.submit(job, s) for s in univ]
+            for i, f in enumerate(as_completed(futs), 1):
+                s, r, e = f.result()
+                recs += r
+                if e:
+                    errs.append(f'{s}：{e}')
+                prog.progress(i / len(univ), text=f'🧪 {i}/{len(univ)}（{s}）　已取得 {len(recs):,} 筆')
+        if stop['fatal']:
+            st.error('❌ ' + stop['fatal'])
+        ss['_opt_df'] = pd.DataFrame(recs) if recs else None
+        ss['_opt_errs'] = errs
+    if not pg_key:
+        st.info('側欄「Polygon（Massive）API Key」填入後才能執行。')
+    df = ss.get('_opt_df')
+    if ss.get('_opt_errs'):
+        with st.expander(f"⚠️ {len(ss['_opt_errs'])} 檔失敗"):
+            st.write(ss['_opt_errs'][:50])
+    if df is not None and len(df):
+        ok = df.get('cpiv', pd.Series(dtype=float)).notna().mean() * 100
+        st.success(f'取得 {len(df):,} 筆（{df.stockId.nunique()} 檔、{df.evalDate.min()}～{df.evalDate.max()}），IV 差可算的比例 {ok:.0f}%')
+        res = opt_analyze(df)
+        if len(res):
+            st.markdown('**結果：每個取樣日依訊號排序，前20% 減後20% 的未來超額報酬**（t 值絕對值 ≥2 且前後兩半同方向才算有效）')
+            st.dataframe(res, use_container_width=True, hide_index=True)
+        else:
+            st.warning('樣本太少：每個取樣日要至少 15 檔有資料才能排序。')
+        import gzip
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode='wb') as gz:
+            gz.write(df.to_csv(index=False).encode('utf-8'))
+        st.download_button('💾 下載選擇權訊號原始紀錄（.csv.gz，給 Claude 分析）', buf.getvalue(),
+                           file_name=f'選擇權訊號回測_{dt.date.today()}.csv.gz', mime='application/gzip', key='opt_dl', on_click='ignore')
+
+
 def render_market_pred(st, ss, K):
+
     st.subheader('🔮 大盤預測評分卡（walk-forward 樣本外驗證）')
     st.caption('用 10 年以上的大盤層級指標（' + MP_DESC + '），每半年只用「當時以前」的資料重算各指標權重，預測下半年。'
                '同時建兩個模型：**報酬模型**從資料學各指標權重、預測未來20日報酬；**風險模型**不學權重，依市場常識固定方向（波動率、VIX 高、跌破長期均線＝風險高）'
@@ -6955,7 +7231,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-02 長期回測用未還原股價篩選'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-02 選擇權訊號回測（Polygon）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -7042,6 +7318,7 @@ def main():
         st.caption('朱家泓方法論 · 美股評分系統（POC 分價量表版）　｜　版本 ' + APP_VERSION)
         st.text_input('Financial Modeling Prep API Key', type='password', key='token')
         st.caption('還沒有 Key？到 financialmodelingprep.com 註冊')
+        st.text_input('Polygon（Massive）API Key（選填，🧪 選擇權訊號回測用）', type='password', key='polygon_key')
         lst_names = ['S&P 500', 'Nasdaq-100', 'SOX半導體', *ALL2000_PARTS, *CUSTOM_SLOTS]
         st.selectbox('載入股票清單', lst_names, key='list_choice', on_change=list_choice_changed,
                      format_func=lambda k: k + (f"({len(ss['lists'].get(k, []))})" if k in CUSTOM_SLOTS else
@@ -7445,7 +7722,7 @@ def main():
                 ss['bt_loaded_name'] = None
                 det.caption(f"回測完成：{stt['saved']:,} 筆評估紀錄，失敗 {stt['failed']} 檔")
 
-    tab_batch, tab_track, tab_bt, tab_mp = st.tabs(['📋 批次分析', '📈 命中追蹤', '🔬 歷史回測', '🔮 大盤預測'])
+    tab_batch, tab_track, tab_bt, tab_mp, tab_opt = st.tabs(['📋 批次分析', '📈 命中追蹤', '🔬 歷史回測', '🔮 大盤預測', '🧪 選擇權訊號'])
     with tab_batch:
         render_batch(st, ss, K)
     with tab_track:
@@ -7454,6 +7731,8 @@ def main():
         render_backtest(st, ss, K)
     with tab_mp:
         render_market_pred(st, ss, K)
+    with tab_opt:
+        render_options_bt(st, ss, K)
 
 
 # ────────────────────────────────────────────────────────────────────
