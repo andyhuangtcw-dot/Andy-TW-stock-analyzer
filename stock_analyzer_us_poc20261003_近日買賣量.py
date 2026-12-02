@@ -1942,9 +1942,10 @@ def _ds(d):
     return d.isoformat()
 
 
-def fetch_price(sid, token, days=None, start=None):
-    end = dt.date.today()
-    st_ = start or (end - dt.timedelta(days=days))
+def fetch_price(sid, token, days=None, start=None, end=None):
+    """end：只抓到這一天（2026-12-01 長期回測用，2008～2016 段不用把之後十年的股價都抓回來）"""
+    st_ = start or (dt.date.today() - dt.timedelta(days=days))
+    end = end or dt.date.today()
     j = fmp_get('/historical-price-eod/full', dict(symbol=to_fmp_symbol(sid), **{'from': _ds(st_), 'to': _ds(end)}), token)
     rows = j if isinstance(j, list) else (j or {}).get('historical')
     if not rows:
@@ -3211,7 +3212,10 @@ BT_SEG_OPTIONS = (['自訂月數'] + [f'三年分六段・第{i + 1}段（{i * 6
                   # 2026-11-06 加測 2020 疫情崩盤＋V 型反彈：第11～14段＝5～7年前（約 2019-11～2021-11）
                   + [f'加測2020崩盤・第{i + 1}段（{i * 6}～{i * 6 + 6}個月前）' for i in range(10, 14)]
                   # 2026-11-12 十年回測：第15～20段＝7～10年前（約 2016-11～2019-11，含 2018 Q4 急跌）
-                  + [f'十年回測・第{i + 1}段（{i * 6}～{i * 6 + 6}個月前）' for i in range(14, 20)])
+                  + [f'十年回測・第{i + 1}段（{i * 6}～{i * 6 + 6}個月前）' for i in range(14, 20)]
+                  # 2026-12-01 長期驗證：第21～38段＝10～19年前（約 2008-03～2017-01；含 2008 金融海嘯、2009 動能崩盤、2011 歐債、2015-16 油價崩跌）
+                  #   只拿來驗證、不拿來調參數；一定要勾「含下市股」（2008 前後倒閉、併購的股票很多）
+                  + [f'長期驗證・第{i + 1}段（{i * 6}～{i * 6 + 6}個月前）' for i in range(20, 38)])
 
 WINSOR_OPTIONS = {'截尾 1%／99%（建議）': 0.01, '截尾 0.5%／99.5%': 0.005, '不處理': 0.0}
 ANALYSIS_DEFAULTS = dict(min_px=10.0, wq=0.01)
@@ -3289,6 +3293,9 @@ def run_backtest(token, universe, months_back, include_div, include_sector, min_
     off = int(end_offset_months or 0)   # 分段回測：評估區間往前推 off 個月（例：第2段＝1～2年前）
     price_days = (months_back + off) * 30 + buf + maxh + 10 + (1100 if include_fq else 400)   # +400天：52週高點、布林收窄需要約一年歷史；P/E 近3年位階要 +1100 天
     q_back = math.ceil((months_back + off) / 3) + 5
+    # 2026-12-01 第21段以後（10年前以上）：個股股價只抓到「評估區間結束＋未來報酬所需天數」，資料量和記憶體約減半
+    #   （這樣最後一筆會早於今天 → 走下市股的分支：起點用今天往回推、評估到最後一筆，區間計算不變）
+    _bt_end = (dt.date.today() - dt.timedelta(days=off * 30) + dt.timedelta(days=int(maxh * 1.6) + 30)) if off >= 120 else None
     bm_err = None
     try:
         bm = fetch_benchmark(token, price_days)
@@ -3312,7 +3319,7 @@ def run_backtest(token, universe, months_back, include_div, include_sector, min_
     def one(sid):
         """回傳 (DataFrame 或 None, 失敗訊息或 None)"""
         try:
-            rows = fetch_price(sid, token, price_days)
+            rows = fetch_price(sid, token, price_days, end=_bt_end)
             b = Bars(rows)
             n = b.n
             # 評估區間起點用「實際抓到的最新一天」往回推（FMP 資料有時不是到今天）
@@ -5020,7 +5027,9 @@ def risk_lights_calc(H):
         if (hist < ch[-1]).mean() >= 0.8:
             on.append(nm)
     sp = ser['SPY']
-    return dict(n=len(on), of=ok, on=on, spy200=(sp[-1] / np.nanmean(sp[-200:]) - 1) * 100, asof=base[-1])
+    sm = ser.get('SMH')
+    smh200 = (sm[-1] / np.nanmean(sm[-200:]) - 1) * 100 if sm is not None and np.isfinite(sm[-1]) else None
+    return dict(n=len(on), of=ok, on=on, spy200=(sp[-1] / np.nanmean(sp[-200:]) - 1) * 100, asof=base[-1], smh200=smh200)
 
 
 def risk_lights_fetch(token):
@@ -5031,6 +5040,20 @@ def risk_lights_fetch(token):
         except Exception:  # noqa
             pass
     return risk_lights_calc(H)
+
+
+SEMI_LEAD_NOTE = ('歷史上（SPY 仍在200日線上時）之後60日內跌≥10% 機率 2008–16 31%、2017–26 59%（平常 8～11%），'
+                  'SPY 60日平均 −2.6%；2015、2018、2025、2026 比 SPY 跌破200日線早 9～29 天')
+
+
+def semi_lead_text(R):
+    """2026-11-29 🔻 半導體領跌警戒：SMH 跌破200日線、但 SPY 還在200日線上（只提醒）"""
+    if not R or R.get('err') or R.get('smh200') is None:
+        return None
+    if R['smh200'] < 0 and R['spy200'] > 0:
+        return (f"🔻 **半導體領跌警戒**：SMH 距200日線 {R['smh200']:+.1f}%、SPY 仍在線上 {R['spy200']:+.1f}% → {SEMI_LEAD_NOTE}"
+                "（只提醒，因子選股照常）")
+    return f"🔻 半導體領跌警戒：未觸發（SMH 距200日線 {R['smh200']:+.1f}%、SPY {R['spy200']:+.1f}%）"
 
 
 def risk_lights_text(R):
@@ -6900,7 +6923,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-11-28 SPY趨勢×波動狀態'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-01 回測延伸到2008'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -7074,7 +7097,11 @@ def main():
                           if 60 <= bt_off < 84 else '')
                        + ('　⚠️ 第15～20段（約 2016-11～2019-11，含 2018 Q4 急跌）是十年回測用：存活者偏差更大、股價歷史要抓更久；'
                           '記憶體不足時把選項分兩次跑（檔案一起載入會自動合併）。大盤評分卡沒涵蓋到的日期，大盤回撤訊號欄會是空的。'
-                          if bt_off >= 84 else '')
+                          if 84 <= bt_off < 120 else '')
+                       + ('　⚠️ 第21～38段（約 2008-03～2017-01）是長期驗證用：**一定要勾「含下市股」**（金融海嘯前後倒閉、被併購的股票很多，不勾報酬會明顯高估）；'
+                          '之後才上市的股票會自動略過（顯示「無資料」屬正常）；早年財報欄位可能較少，跑完先確認 F 分數／應計比率有沒有值。'
+                          '建議先跑 2008～2009：第37段≈2008/9～2009/3（金融海嘯）、第36段≈2009/3～2009/9（垃圾股大反彈、動能崩盤）、第38段≈2008/3～2008/9、第35段≈2009/9～2010/2；第31段≈2011/8～2012/2（歐債）。'
+                          if bt_off >= 120 else '')
                        + '　每筆紀錄會附上當天的大盤回撤訊號（需要先建立🔮大盤評分卡；多抓約5次API），用來模擬「減碼＋選股」。')
         bt_div = st.checkbox('📈 近1季YoY乖離度（股價歷史要抓超過1年，明顯拉長時間）', key='bt_div')
         bt_sector = st.checkbox('🏭 類股狀態濾網（每檔多一次 sector 查詢）', key='bt_sector')
@@ -7513,6 +7540,9 @@ def render_batch(st, ss, K):
                            ('急跌／V反彈期間 **暫停 F≥6 門檻**（崩盤後領漲的常是財報差的股票）' if _reg != '正常' else
                             '⚠️ 多數股票沒有 F 分數（沒勾「💎 財報品質」），**未套用 F≥6 門檻**')))
             st.markdown(risk_lights_text(ss.get('_risk_lights')))
+            _sl = semi_lead_text(ss.get('_risk_lights'))
+            if _sl:
+                st.markdown(_sl)
             st.markdown(spy_trend_vol_text(ss.get('_spy_tv')))
             st.caption('2026-11-20 新做法：台股 B方案那種追短線強勢股在美股無效（強勢股短線反而拉回），美股有效的是中期動能＋財報品質。'
                        '兩段樣本外驗證：20檔 年化約 30%（2017–19）／22%（2022–26），同股票池等權 14%／11%；最大回撤約 −21%／−37%（比大盤深）。'

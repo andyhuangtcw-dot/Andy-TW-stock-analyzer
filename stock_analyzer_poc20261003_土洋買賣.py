@@ -4046,7 +4046,9 @@ def us_risk_calc(H):
         ok += 1
         if (ch[-757:-1] < ch[-1]).mean() >= 0.8:
             on.append(nm)
-    return dict(n=len(on), of=ok, on=on, asof=base[-1])
+    sm, sp = ser.get('SMH'), ser.get('SPY')
+    f2 = lambda x: (x[-1] / np.nanmean(x[-200:]) - 1) * 100 if x is not None and np.isfinite(x[-1]) else None
+    return dict(n=len(on), of=ok, on=on, asof=base[-1], smh200=f2(sm), spy200=f2(sp))
 
 
 def us_risk_fetch(fmp_key):
@@ -4108,7 +4110,23 @@ def us_risk_lines(pred=None):
         v = '正常'
     return [f"・🌐 **美股外部風險燈 {R['n']}/{R['of']}**（美股 {R['asof']}）" + (f"：{'、'.join(R['on'])}" if R['on'] else '')
             + (f"　加權距200日線 {b200:+.1f}%" if b200 is not None else '') + f"　→ {v}"
-            + (f"（抓不到：{'、'.join(R['bad'])}）" if R.get('bad') else '')]
+            + (f"（抓不到：{'、'.join(R['bad'])}）" if R.get('bad') else '')] + semi_lead_lines(R, b200)
+
+
+def semi_lead_lines(R, b200):
+    """2026-11-29 🔻 半導體領跌警戒（只提醒）：美股 SMH 跌破200日線、但加權還在200日線上。
+    台股代理指數（台積電40%＋其他等權）2018–2026 驗證：加權在線上時，這個情況之後60日內跌≥10% 機率約 83%（平常 17%）、
+    60日平均 −8.2%（平常 +5.0%）；2022/1、2025/2 都比加權跌破200日線早 10～24 個交易日。樣本只有約 35 天（2～3 次事件），
+    也有 2019、2023、2024 年的假警報"""
+    if R.get('smh200') is None:
+        return []
+    up = b200 is None or b200 > 0
+    if R['smh200'] < 0 and up:
+        return [f"・🔻 **半導體領跌警戒**：美股 SMH 距200日線 {R['smh200']:+.1f}%、加權仍在200日線上"
+                + (f" {b200:+.1f}%" if b200 is not None else '')
+                + " → 歷史上加權之後60日內跌≥10% 機率約 83%（平常 17%）、60日平均 −8%；2022、2025 都比加權跌破200日線早 2～5 週"
+                "（樣本少、也有假警報；只提醒，不調整建議持股）"]
+    return [f"・🔻 半導體領跌警戒：未觸發（SMH 距200日線 {R['smh200']:+.1f}%" + (f"、加權 {b200:+.1f}%" if b200 is not None else '') + '）']
 
 
 def market_guide_lines(mt, kp, pred=None):
@@ -6677,7 +6695,7 @@ def parse_stocks(txt):
     return [s.strip() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-11-25 建議持股註明只限大盤部位'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-11-29 半導體領跌警戒'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
