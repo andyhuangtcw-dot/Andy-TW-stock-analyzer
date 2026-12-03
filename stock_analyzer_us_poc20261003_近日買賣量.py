@@ -5364,7 +5364,8 @@ def opt_ckpt_meta():
     try:
         if os.path.exists(OPT_CKPT_FILE):
             with open(OPT_CKPT_FILE + '.meta', 'r', encoding='utf-8') as fh:
-                return json.load(fh)
+                m = json.load(fh)
+            return m if m.get('n_rec') or m.get('n_done') else None   # 2026-12-03 空的進度不用顯示
     except Exception:  # noqa
         pass
     return None
@@ -5530,13 +5531,17 @@ def render_options_bt(st, ss, K):
         prev, done = [], set()
         if use_srv and meta:
             try:
-                prev.append(pd.read_csv(OPT_CKPT_FILE))
+                if meta.get('n_rec'):
+                    prev.append(pd.read_csv(OPT_CKPT_FILE))
                 done |= set(meta.get('done') or [])
             except Exception as ex:  # noqa
                 st.warning(f'伺服器進度讀取失敗：{ex}')
         for f in ups or []:
             try:
-                x = pd.read_csv(io.BytesIO(f.getvalue()), compression='gzip' if f.name.endswith('.gz') else None)
+                try:
+                    x = pd.read_csv(io.BytesIO(f.getvalue()), compression='gzip' if f.name.endswith('.gz') else None)
+                except pd.errors.EmptyDataError:
+                    continue   # 空的進度檔
                 prev.append(x)
                 done |= set(x.stockId.astype(str))
             except Exception as ex:  # noqa
@@ -7453,7 +7458,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-02e 選擇權回測即時狀態'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-03 選擇權回測空進度修正'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
