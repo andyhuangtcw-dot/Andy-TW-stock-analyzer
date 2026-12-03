@@ -5267,10 +5267,13 @@ def bs_iv(price, S, K, T, typ, r=OPT_R):
         return None
 
 
-def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
-    """單一股票：每 step 個交易日算一次選擇權訊號 → [dict]"""
+def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dates=None):
+    """單一股票：每 step 個交易日算一次選擇權訊號 → [dict]
+    only_dates：{日期: 因子排名}（2026-12-03 因子前N名模式：只在這檔股票進入因子前N名的那幾天取樣）"""
     end = dt.date.today()
     start = end - dt.timedelta(days=int(years * 365) + 5)
+    if only_dates:
+        start = min(start, dt.date.fromisoformat(min(only_dates)) - dt.timedelta(days=5))
     adj = fetch_price(sid, fmp_token, start=start - dt.timedelta(days=10))
     raw = fetch_price_raw_map(sid, fmp_token, start - dt.timedelta(days=10), end)
     if not raw:
@@ -5282,7 +5285,8 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
     idx = {d: i for i, d in enumerate(r['date'] for r in adj)}
     alld = [r['date'] for r in adj]
     bars_cache, out, prev = {}, [], {}
-    for d in dates[::step]:
+    samp = [x for x in dates if x in only_dates] if only_dates else dates[::step]
+    for d in samp:
         S = (raw.get(d) or (None,))[0]
         if not S:
             _OPT_SKIP['無股價'] = _OPT_SKIP.get('無股價', 0) + 1
@@ -5309,6 +5313,8 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
         p_atm = min(puts, key=lambda c: abs(c['k'] - c_atm['k']))
         p_otm = min(puts, key=lambda c: abs(c['k'] - 0.92 * S))
         rec = dict(evalDate=d, stockId=sid, S=S, dte=round(T * 365), exp=exp, K_atm=c_atm['k'], K_otm=p_otm['k'])
+        if only_dates:
+            rec['factorRank'] = only_dates.get(d)
         for nm, c in (('C', c_atm), ('P', p_atm), ('Potm', p_otm)):
             if c['t'] not in bars_cache:
                 try:
@@ -5318,6 +5324,19 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
                 except Exception:  # noqa
                     bars_cache[c['t']] = {}
             px, vol = bars_cache[c['t']].get(d, (None, 0))
+            if px is None:   # 2026-12-03 日K 少了這一天 → 改查單日開收盤（/v1/open-close），並記錄原因
+                try:
+                    oc = pg_get(f"/v1/open-close/{c['t']}/{d}", {'adjusted': 'false'}, pg_key)
+                    if oc.get('close'):
+                        px, vol = float(oc['close']), float(oc.get('volume') or 0)
+                        bars_cache[c['t']][d] = (px, vol)
+                        _OPT_SKIP['單日補抓成功'] = _OPT_SKIP.get('單日補抓成功', 0) + 1
+                except RuntimeError as ex:
+                    if 'Polygon 拒絕' in str(ex):
+                        raise
+                except Exception:  # noqa
+                    pass
+            rec[f'nb{nm}'] = len(bars_cache[c['t']])
             rec[f'px{nm}'], rec[f'vol{nm}'] = px, vol
             rec[f'iv{nm}'] = bs_iv(px, S, c['k'], T, 'call' if nm == 'C' else 'put') if px else None
         if not rec['ivC'] and not rec['ivP']:
@@ -5451,6 +5470,32 @@ def storage_capacity_report(target_mb=200):
 _OPT_SKIP = {}
 
 
+def opt_factor_plan(files, topn, rb, years):
+    """2026-12-03 從上傳的美股回測檔算因子排名（半年動能＋低應計，各取百分位平均；排除追高組合不做）→ {股票: {換股日: 排名}}"""
+    L = []
+    for f in files:
+        try:
+            L.append(pd.read_csv(io.BytesIO(f.getvalue()), compression='gzip' if f.name.endswith('.gz') else None,
+                                 usecols=lambda c: c in ('evalDate', 'stockId', 'rs6_1', 'accr')))
+        except Exception:  # noqa
+            pass
+    if not L:
+        return None
+    B = pd.concat(L).drop_duplicates(['evalDate', 'stockId']).dropna(subset=['rs6_1', 'accr'])
+    B = B[B.evalDate >= (dt.date.today() - dt.timedelta(days=int(years * 365))).isoformat()]
+    if B.empty:
+        return None
+    ds = sorted(B.evalDate.unique())[::rb]
+    B = B[B.evalDate.isin(ds)].copy()
+    B['f'] = (B.groupby('evalDate').rs6_1.rank(pct=True) + (-B.accr).groupby(B.evalDate).rank(pct=True)) / 2
+    B['r'] = B.groupby('evalDate').f.rank(ascending=False, method='first')
+    B = B[B.r <= topn]
+    plan = {}
+    for sid, d, r in zip(B.stockId.astype(str), B.evalDate, B.r):
+        plan.setdefault(sid, {})[d] = int(r)
+    return plan
+
+
 OPT_SIGNALS = [('cpiv', '買賣權IV差（買權−賣權）', +1), ('skew', '偏斜（價外賣權IV−價平買權IV）', -1), ('ivAtm', '價平IV', 0),
                ('d_cpiv', 'IV差變化', +1), ('d_skew', '偏斜變化', -1), ('d_ivAtm', '價平IV變化', 0), ('pcVolAtm', '價平P/C成交量比', -1)]
 
@@ -5494,21 +5539,39 @@ def render_options_bt(st, ss, K):
     pg_key = (ss.get('polygon_key') or '').strip()
     fmp = (ss.get('token') or '').strip()
     c1, c2, c3, c4 = st.columns(4)
-    src = c1.selectbox('股票池', ['自訂代號', 'Nasdaq-100', 'SOX半導體', 'S&P 500'], key='opt_univ')
+    src = c1.selectbox('股票池', ['自訂代號', 'Nasdaq-100', 'SOX半導體', 'S&P 500', '因子選股前N名（上傳美股回測檔）'], key='opt_univ')
     years = c2.selectbox('回測年數', [1, 2, 3, 4], index=1, key='opt_years', help='不能超過你方案的歷史長度')
     step = c3.selectbox('每幾個交易日取樣一次', [5, 10, 20], index=0, key='opt_step')
     workers = c4.number_input('平行數', 1, 16, 6, 1, key='opt_workers')
     plan = st.radio('Polygon 方案', ['免費 Basic（每分鐘 5 次）', '付費 Starter 以上（不限次數）'], horizontal=True, key='opt_plan',
                     help='免費方案程式會自動限速成每 12 秒 1 次，跑得很慢；付費方案不限速')
     _PG_RATE['per_min'] = 5 if plan.startswith('免費') else 0
-    if src == '自訂代號':
+    only_plan = None
+    if src.startswith('因子選股'):
+        st.caption('上傳「🔬 歷史回測」下載的美股回測檔（可多選，例如第1～4段），程式用「半年動能＋低應計」算每個換股日的因子排名，'
+                   '只在股票進入前 N 名的那幾天抓選擇權。回測檔的日期要落在 Polygon 方案的歷史範圍內（Starter 約 2 年）。')
+        fc1, fc2, fc3 = st.columns(3)
+        bt_files = fc1.file_uploader('美股回測檔（.csv.gz，可多選）', type=['gz', 'csv'], accept_multiple_files=True, key='opt_btfiles')
+        topn = fc2.number_input('每次取前 N 名', 10, 200, 50, 10, key='opt_topn')
+        rb = fc3.selectbox('每幾個交易日換一次（取樣）', [20, 10, 5], index=0, key='opt_rb')
+        if bt_files:
+            only_plan = opt_factor_plan(bt_files, int(topn), int(rb), years)
+            ss['_opt_plan'] = only_plan
+        only_plan = only_plan or ss.get('_opt_plan')
+        univ = sorted(only_plan) if only_plan else []
+        if only_plan:
+            _nd = len({d for v in only_plan.values() for d in v})
+            st.caption(f'因子前 {int(topn)} 名：{_nd} 個換股日、共 {len(univ)} 檔不同股票、{sum(len(v) for v in only_plan.values()):,} 個（股票×日期）')
+    elif src == '自訂代號':
         txt = st.text_area('代號（逗號或空白分隔；橫斷面排序至少要 15 檔，建議 30 檔以上）',
                            ss.get('opt_custom', 'AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AVGO,AMD,NFLX,COST,JPM,V,MA,UNH,LLY,XOM,HD,PG,KO,'
                                                  'PEP,ORCL,CRM,ADBE,INTC,QCOM,MU,TXN,AMAT,LRCX,BA,CAT,GS,MS,WMT,DIS,NKE,PYPL,UBER,PLTR'), key='opt_custom')
         univ = [x.strip().upper() for x in re.split(r'[,\s]+', txt) if x.strip()]
     else:
         univ = list({'Nasdaq-100': K['NASDAQ100_LIST'], 'SOX半導體': K['SOX_LIST'], 'S&P 500': K['SP500_LIST']}[src])
-    n_s = len(range(0, int(years * 252), int(step)))
+    if only_plan is None and src.startswith('因子選股'):
+        st.info('請先上傳美股回測檔。')
+    n_s = (sum(len(v) for v in only_plan.values()) / max(1, len(only_plan))) if only_plan else len(range(0, int(years * 252), int(step)))
     _calls = int(len(univ) * n_s * 2.2)
     st.caption(f'共 {len(univ)} 檔；每檔約 {n_s} 個取樣日 → Polygon 約 {_calls:,} 次、FMP 約 {len(univ) * 2} 次。'
                + (f'免費方案每分鐘 5 次 → 約需 {_calls / 5 / 60:.1f} 小時（Streamlit 長時間沒動作可能中斷，建議先 1 檔、1 年、每 20 天取樣試跑）。'
@@ -5563,7 +5626,7 @@ def render_options_bt(st, ss, K):
             if stop['fatal']:
                 return s, [], None
             try:
-                return s, opt_signals_one(s, fmp, pg_key, years, int(step)), None
+                return s, opt_signals_one(s, fmp, pg_key, years, int(step), only_dates=(only_plan or {}).get(s)), None
             except RuntimeError as ex:   # Key／方案問題 → 停止
                 if 'Polygon 拒絕' in str(ex) or '429' in str(ex):
                     stop['fatal'] = str(ex)
@@ -5620,7 +5683,7 @@ def render_options_bt(st, ss, K):
     if df is not None and len(df):
         ok = df.get('cpiv', pd.Series(dtype=float)).notna().mean() * 100
         st.success(f'取得 {len(df):,} 筆（{df.stockId.nunique()} 檔、{df.evalDate.min()}～{df.evalDate.max()}），IV 差可算的比例 {ok:.0f}%')
-        res = opt_analyze(df)
+        res = opt_analyze(df, min_n=8 if 'factorRank' in df.columns else 15)
         if len(res):
             st.markdown('**結果：每個取樣日依訊號排序，前20% 減後20% 的未來超額報酬**（t 值絕對值 ≥2 且前後兩半同方向才算有效）')
             st.dataframe(res, use_container_width=True, hide_index=True)
@@ -7458,7 +7521,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-03 選擇權回測空進度修正'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-03c 選擇權回測：因子前N名股票池'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
