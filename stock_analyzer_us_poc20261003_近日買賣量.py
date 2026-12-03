@@ -5177,6 +5177,7 @@ def pg_get(path, params, key, tries=6):
             msg = j.get('message') or j.get('error') or j.get('status') or ''
             if r.status_code == 429:
                 n429 += 1
+                _OPT_SKIP['被限速等待(429)'] = _OPT_SKIP.get('被限速等待(429)', 0) + 1
                 last = RuntimeError(f'Polygon 超過每分鐘次數上限（429）：{msg}。免費 Basic 方案每分鐘只能 5 次，請在上方「方案」選「免費 Basic」')
                 time.sleep(15 * min(n429, 4))
                 break
@@ -5272,6 +5273,8 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
     start = end - dt.timedelta(days=int(years * 365) + 5)
     adj = fetch_price(sid, fmp_token, start=start - dt.timedelta(days=10))
     raw = fetch_price_raw_map(sid, fmp_token, start - dt.timedelta(days=10), end)
+    if not raw:
+        raise ValueError('FMP 抓不到未還原分割股價（non-split-adjusted）')
     dates = [r['date'] for r in adj if r['date'] >= start.isoformat()]
     if not dates:
         return []
@@ -5282,6 +5285,7 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
     for d in dates[::step]:
         S = (raw.get(d) or (None,))[0]
         if not S:
+            _OPT_SKIP['無股價'] = _OPT_SKIP.get('無股價', 0) + 1
             continue
         d0 = dt.date.fromisoformat(d)
         try:
@@ -5316,6 +5320,8 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30):
             px, vol = bars_cache[c['t']].get(d, (None, 0))
             rec[f'px{nm}'], rec[f'vol{nm}'] = px, vol
             rec[f'iv{nm}'] = bs_iv(px, S, c['k'], T, 'call' if nm == 'C' else 'put') if px else None
+        if not rec['ivC'] and not rec['ivP']:
+            _OPT_SKIP['無權利金'] = _OPT_SKIP.get('無權利金', 0) + 1
         if rec['ivC'] and rec['ivP']:
             rec['cpiv'] = rec['ivC'] - rec['ivP']
             rec['ivAtm'] = (rec['ivC'] + rec['ivP']) / 2
@@ -5543,7 +5549,8 @@ def render_options_bt(st, ss, K):
         else:
             k = int(re.search(r'第 (\d+) 段', seg_pick).group(1)) - 1
             todo = [x for x in univ[k * seg_n:(k + 1) * seg_n] if x not in done]
-        st.info(f'已完成 {len(done)} 檔（{len(old):,} 筆）會略過；這次要跑 {len(todo)} 檔')
+        st.info(f'先前進度：{len(done)} 檔（{len(old):,} 筆），這次略過；這次要跑 {len(todo)} 檔')
+        live = st.empty()
         recs, errs, prog = [], [], st.progress(0.0)
         stop = {'fatal': None}
 
@@ -5572,7 +5579,10 @@ def render_options_bt(st, ss, K):
                         errs.append(f'{s_}：{e}')
                     elif not stop['fatal']:
                         done.add(s_)
-                    prog.progress(n_ok / max(1, len(todo)), text=f'🧪 {n_ok}/{len(todo)}（{s_}）　這次已取得 {len(recs):,} 筆')
+                    prog.progress(n_ok / max(1, len(todo)), text=f'🧪 已處理 {n_ok}/{len(todo)} 檔（最新：{s_}，{len(r)} 筆）　這次共取得 {len(recs):,} 筆')
+                    _sk = '、'.join(f"{k} {v} {'次' if '429' in k else '天'}" for k, v in _OPT_SKIP.items())
+                    live.caption(f"狀態：{_sk or '正常'}　｜　失敗 {len(errs)} 檔" + (f"（最新：{errs[-1]}）" if errs else '')
+                                 + ('　｜　⛔ ' + stop['fatal'] if stop['fatal'] else ''))
             # 每段結束：存伺服器＋更新下載按鈕
             allf = pd.concat([old, pd.DataFrame(recs)], ignore_index=True) if recs else old
             data = opt_ckpt_save(allf, done, dict(years=years, step=int(step), univ=len(univ)))
@@ -5585,6 +5595,8 @@ def render_options_bt(st, ss, K):
             st.error('❌ ' + stop['fatal'] + '（已完成的部分有存進度，修正後勾「接續」再按開始）')
         if _OPT_SKIP.get('無合約'):
             st.warning(f"⚠️ 有 {_OPT_SKIP['無合約']} 個取樣日查不到選擇權合約（可能超過方案的歷史長度，或方案不含已到期合約）")
+        if _OPT_SKIP.get('無權利金'):
+            st.warning(f"⚠️ 有 {_OPT_SKIP['無權利金']} 個取樣日查得到合約但沒有權利金成交資料（方案可能不含選擇權日K）")
         _OPT_SKIP.clear()
         allf = pd.concat([old, pd.DataFrame(recs)], ignore_index=True) if recs else old
         ss['_opt_df'] = allf if len(allf) else None
@@ -7441,7 +7453,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-02d 選擇權回測分段存檔＋容量測試'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-02e 選擇權回測即時狀態'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
