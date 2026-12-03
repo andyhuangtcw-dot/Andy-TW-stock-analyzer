@@ -5470,24 +5470,37 @@ def storage_capacity_report(target_mb=200):
 _OPT_SKIP = {}
 
 
-def opt_factor_plan(files, topn, rb, years):
-    """2026-12-03 從上傳的美股回測檔算因子排名（半年動能＋低應計，各取百分位平均；排除追高組合不做）→ {股票: {換股日: 排名}}"""
+def opt_factor_plan(files, topn, rb, years, notes=None):
+    """2026-12-03 從上傳的美股回測檔算因子排名（半年動能＋低應計，各取百分位平均；排除追高組合不做）→ {股票: {換股日: 排名}}
+    2026-12-03d：檔案缺欄位不再當掉 —— 沒有 rs6_1 的檔案略過；沒有 accr（回測沒勾 💎 財報品質）就只用半年動能，並在 notes 記錄"""
+    notes = notes if notes is not None else []
     L = []
     for f in files:
         try:
-            L.append(pd.read_csv(io.BytesIO(f.getvalue()), compression='gzip' if f.name.endswith('.gz') else None,
-                                 usecols=lambda c: c in ('evalDate', 'stockId', 'rs6_1', 'accr')))
-        except Exception:  # noqa
-            pass
+            x = pd.read_csv(io.BytesIO(f.getvalue()), compression='gzip' if f.name.endswith('.gz') else None,
+                            usecols=lambda c: c in ('evalDate', 'stockId', 'rs6_1', 'accr'))
+        except Exception as ex:  # noqa
+            notes.append(f'{f.name}：讀取失敗（{str(ex)[:60]}）')
+            continue
+        if 'rs6_1' not in x.columns or 'evalDate' not in x.columns:
+            notes.append(f'{f.name}：沒有半年動能欄位（rs6_1），略過')
+            continue
+        if 'accr' not in x.columns or x['accr'].notna().mean() < 0.3:
+            notes.append(f'{f.name}：沒有應計比率（回測沒勾「💎 財報品質」），這個檔只用半年動能排名')
+            x['accr'] = np.nan
+        L.append(x)
     if not L:
         return None
-    B = pd.concat(L).drop_duplicates(['evalDate', 'stockId']).dropna(subset=['rs6_1', 'accr'])
+    B = pd.concat(L).drop_duplicates(['evalDate', 'stockId']).dropna(subset=['rs6_1'])
     B = B[B.evalDate >= (dt.date.today() - dt.timedelta(days=int(years * 365))).isoformat()]
     if B.empty:
+        notes.append(f'回測檔的日期都早於 {years} 年前（超過 Polygon 方案的歷史範圍）')
         return None
     ds = sorted(B.evalDate.unique())[::rb]
     B = B[B.evalDate.isin(ds)].copy()
-    B['f'] = (B.groupby('evalDate').rs6_1.rank(pct=True) + (-B.accr).groupby(B.evalDate).rank(pct=True)) / 2
+    p_rs = B.groupby('evalDate').rs6_1.rank(pct=True)
+    p_ac = (-B.accr).groupby(B.evalDate).rank(pct=True)
+    B['f'] = np.where(p_ac.notna(), (p_rs + p_ac) / 2, p_rs)
     B['r'] = B.groupby('evalDate').f.rank(ascending=False, method='first')
     B = B[B.r <= topn]
     plan = {}
@@ -5555,8 +5568,11 @@ def render_options_bt(st, ss, K):
         topn = fc2.number_input('每次取前 N 名', 10, 200, 50, 10, key='opt_topn')
         rb = fc3.selectbox('每幾個交易日換一次（取樣）', [20, 10, 5], index=0, key='opt_rb')
         if bt_files:
-            only_plan = opt_factor_plan(bt_files, int(topn), int(rb), years)
+            _notes = []
+            only_plan = opt_factor_plan(bt_files, int(topn), int(rb), years, _notes)
             ss['_opt_plan'] = only_plan
+            for _n in _notes:
+                st.warning('⚠️ ' + _n)
         only_plan = only_plan or ss.get('_opt_plan')
         univ = sorted(only_plan) if only_plan else []
         if only_plan:
@@ -7521,7 +7537,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-03c 選擇權回測：因子前N名股票池'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-03d 因子前N名讀檔容錯'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
