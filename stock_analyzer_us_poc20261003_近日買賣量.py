@@ -5302,20 +5302,18 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dat
         if not cons:
             _OPT_SKIP['無合約'] = _OPT_SKIP.get('無合約', 0) + 1
             continue
-        exps = sorted({c['exp'] for c in cons}, key=lambda e: abs((dt.date.fromisoformat(e) - d0).days - dte_target))
-        exp = exps[0]
+        # 2026-12-04：優先用「月選擇權」（每月第3個週五，流動性最好），沒有才用最接近30天的週選擇權
+        _ex_all = sorted({c['exp'] for c in cons}, key=lambda e: abs((dt.date.fromisoformat(e) - d0).days - dte_target))
+        _monthly = [e for e in _ex_all if dt.date.fromisoformat(e).weekday() == 4 and 15 <= dt.date.fromisoformat(e).day <= 21]
+        exp = (_monthly or _ex_all)[0]
         T = (dt.date.fromisoformat(exp) - d0).days / 365
         calls = [c for c in cons if c['exp'] == exp and c['typ'] == 'call']
         puts = [c for c in cons if c['exp'] == exp and c['typ'] == 'put']
         if not calls or not puts:
             continue
-        c_atm = min(calls, key=lambda c: abs(c['k'] - S))
-        p_atm = min(puts, key=lambda c: abs(c['k'] - c_atm['k']))
-        p_otm = min(puts, key=lambda c: abs(c['k'] - 0.92 * S))
-        rec = dict(evalDate=d, stockId=sid, S=S, dte=round(T * 365), exp=exp, K_atm=c_atm['k'], K_otm=p_otm['k'])
-        if only_dates:
-            rec['factorRank'] = only_dates.get(d)
-        for nm, c in (('C', c_atm), ('P', p_atm), ('Potm', p_otm)):
+
+        def _px(c):
+            """這張合約在 d 當天的收盤與量；日K沒有就查單日開收盤"""
             if c['t'] not in bars_cache:
                 try:
                     bars_cache[c['t']] = pg_opt_bars(c['t'], d, exp, pg_key)
@@ -5323,28 +5321,53 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dat
                     raise
                 except Exception:  # noqa
                     bars_cache[c['t']] = {}
-            px, vol = bars_cache[c['t']].get(d, (None, 0))
-            if px is None:   # 2026-12-03 日K 少了這一天 → 改查單日開收盤（/v1/open-close），並記錄原因
+            px_, vol_ = bars_cache[c['t']].get(d, (None, 0))
+            if px_ is None:
                 try:
                     oc = pg_get(f"/v1/open-close/{c['t']}/{d}", {'adjusted': 'false'}, pg_key)
                     if oc.get('close'):
-                        px, vol = float(oc['close']), float(oc.get('volume') or 0)
-                        bars_cache[c['t']][d] = (px, vol)
+                        px_, vol_ = float(oc['close']), float(oc.get('volume') or 0)
+                        bars_cache[c['t']][d] = (px_, vol_)
                         _OPT_SKIP['單日補抓成功'] = _OPT_SKIP.get('單日補抓成功', 0) + 1
                 except RuntimeError as ex:
                     if 'Polygon 拒絕' in str(ex):
                         raise
                 except Exception:  # noqa
                     pass
-            rec[f'nb{nm}'] = len(bars_cache[c['t']])
-            rec[f'px{nm}'], rec[f'vol{nm}'] = px, vol
-            rec[f'iv{nm}'] = bs_iv(px, S, c['k'], T, 'call' if nm == 'C' else 'put') if px else None
+            return px_, vol_, len(bars_cache[c['t']])
+        # 價平：依離現價遠近試前3個履約價，買權和賣權都有成交的那個優先（冷門履約價當天常沒成交）
+        cmap = {c['k']: c for c in calls}
+        pmap = {c['k']: c for c in puts}
+        ks = sorted(set(cmap) & set(pmap), key=lambda k: abs(k - S))[:3] or sorted(cmap, key=lambda k: abs(k - S))[:1]
+        pick = None
+        for k_ in ks:
+            rc = _px(cmap[k_]) if k_ in cmap else (None, 0, 0)
+            rp = _px(pmap[k_]) if k_ in pmap else (None, 0, 0)
+            if pick is None or (rc[0] and rp[0] and not (pick[1][0] and pick[2][0])):
+                pick = (k_, rc, rp)
+            if rc[0] and rp[0]:
+                break
+        k_atm, rc, rp = pick
+        if not (rc[0] and rp[0]) and len(ks) > 1:
+            _OPT_SKIP['價平換履約價仍缺'] = _OPT_SKIP.get('價平換履約價仍缺', 0) + 1
+        ro, k_otm = (None, 0, 0), None
+        for c in sorted(puts, key=lambda c: abs(c['k'] - 0.92 * S))[:3]:
+            ro, k_otm = _px(c), c['k']
+            if ro[0]:
+                break
+        rec = dict(evalDate=d, stockId=sid, S=S, dte=round(T * 365), exp=exp, K_atm=k_atm, K_otm=k_otm)
+        if only_dates:
+            rec['factorRank'] = only_dates.get(d)
+        for nm, kk, r_ in (('C', k_atm, rc), ('P', k_atm, rp), ('Potm', k_otm, ro)):
+            rec[f'nb{nm}'] = r_[2]
+            rec[f'px{nm}'], rec[f'vol{nm}'] = r_[0], r_[1]
+            rec[f'iv{nm}'] = bs_iv(r_[0], S, kk, T, 'call' if nm == 'C' else 'put') if r_[0] else None
         if not rec['ivC'] and not rec['ivP']:
             _OPT_SKIP['無權利金'] = _OPT_SKIP.get('無權利金', 0) + 1
         if rec['ivC'] and rec['ivP']:
             rec['cpiv'] = rec['ivC'] - rec['ivP']
             rec['ivAtm'] = (rec['ivC'] + rec['ivP']) / 2
-        if rec['ivC'] and rec.get('ivPotm') and abs(p_otm['k'] / S - 0.92) < 0.06:
+        if rec['ivC'] and rec.get('ivPotm') and k_otm and abs(k_otm / S - 0.92) < 0.06:
             rec['skew'] = rec['ivPotm'] - rec['ivC']
         if rec['volC']:
             rec['pcVolAtm'] = (rec['volP'] or 0) / rec['volC']
@@ -5468,6 +5491,152 @@ def storage_capacity_report(target_mb=200):
 
 
 _OPT_SKIP = {}
+
+
+# ════════════════════════════════════════════════════════════════════
+# 2026-12-04 🧭 選擇權風險體檢（改寫自 options_probability.py）：用 Massive 選擇權快照算每檔的
+#   30天預期區間、大跌機率、偏斜；只提醒、不影響因子選股（回測：偏斜／IV差方向對但 t≈1.6～1.9，且多數中小型股選擇權太少）
+# ════════════════════════════════════════════════════════════════════
+def _ncdf(x):
+    x = np.asarray(x, float)
+    return 0.5 * (1 + np.vectorize(math.erf)(x / math.sqrt(2)))
+
+
+def _bs_call_v(S, K, T, r, sig):
+    sq = sig * math.sqrt(T)
+    d1 = (np.log(S / K) + (r + 0.5 * sig ** 2) * T) / sq
+    return S * _ncdf(d1) - K * math.exp(-r * T) * _ncdf(d1 - sq)
+
+
+def optrisk_chain(ticker, key, days=30):
+    today = dt.date.today()
+    p = {'expiration_date.gte': (today + dt.timedelta(days=5)).isoformat(),
+         'expiration_date.lte': (today + dt.timedelta(days=int(days * 1.6) + 30)).isoformat(), 'limit': 250}
+    j = pg_get(f'/v3/snapshot/options/{ticker.upper()}', p, key)
+    out = []
+    for _ in range(40):
+        out += j.get('results') or []
+        if not j.get('next_url'):
+            break
+        j = pg_get(j['next_url'], {}, key)
+    return out
+
+
+def optrisk_one(ticker, key, S_hint=None, days=30, r=OPT_R, max_spread=0.5, min_oi=10):
+    """回傳 dict：S, ivAtm, lo/hi（16%／84% 分位）, pDrop15, pTouchDrop15, skew（90%價位IV−價平IV）, n, exps；失敗回 dict(err=...)"""
+    chain = optrisk_chain(ticker, key, days)
+    if not chain:
+        return dict(err='沒有選擇權')
+    S = None
+    for o in chain:
+        p_ = (o.get('underlying_asset') or {}).get('price')
+        if p_:
+            S = float(p_)
+            break
+    S = S or S_hint
+    if not S:
+        return dict(err='取不到現價')
+    today = dt.date.today()
+    rows = []
+    for o in chain:
+        d = o.get('details') or {}
+        q = o.get('last_quote') or {}
+        try:
+            K, exp, cp = float(d['strike_price']), dt.date.fromisoformat(d['expiration_date']), d['contract_type']
+        except Exception:  # noqa
+            continue
+        bid, ask = q.get('bid') or 0, q.get('ask') or 0
+        if bid <= 0 or ask <= 0 or ask < bid or (ask - bid) / ((bid + ask) / 2) > max_spread:
+            continue
+        if (o.get('open_interest') or 0) < min_oi:
+            continue
+        if (cp == 'call' and K < S) or (cp == 'put' and K > S):
+            continue
+        T = max((exp - today).days, 0.5) / 365
+        iv = o.get('implied_volatility')
+        if not iv or iv <= 0 or iv > 5:
+            iv = bs_iv((bid + ask) / 2, S, K, T, cp, r)
+        if iv:
+            rows.append((exp, T, math.log(K / S), float(iv)))
+    if not rows:
+        return dict(err='合約價差太大／未平倉太少')
+    df = pd.DataFrame(rows, columns=['exp', 'T', 'k', 'iv'])
+    smiles = []
+    for exp, g in df.groupby('exp'):
+        T = g['T'].iloc[0]
+        atm = g.loc[g.k.abs().idxmin(), 'iv']
+        g = g[g.k.abs() <= 3 * atm * math.sqrt(T) + 0.05]
+        if len(g) < 6:
+            continue
+        coef = np.polyfit(g.k, g.iv, 2 if len(g) >= 8 else 1, w=1.0 / (0.02 + g.k.abs()))
+        smiles.append((T, coef, g.k.min(), g.k.max()))
+    if not smiles:
+        return dict(err='每個到期日的可用合約都太少')
+    smiles.sort(key=lambda x: x[0])
+
+    def iv_one(sm, k):
+        return np.clip(np.polyval(sm[1], np.clip(k, sm[2], sm[3])), 0.01, 5.0)
+
+    def iv_at(k, T):
+        k = np.asarray(k, float)
+        if T <= smiles[0][0]:
+            return iv_one(smiles[0], k)
+        if T >= smiles[-1][0]:
+            return iv_one(smiles[-1], k)
+        for a, b in zip(smiles[:-1], smiles[1:]):
+            if a[0] <= T <= b[0]:
+                wa, wb = iv_one(a, k) ** 2 * a[0], iv_one(b, k) ** 2 * b[0]
+                return np.sqrt(np.maximum(wa + (wb - wa) * (T - a[0]) / (b[0] - a[0]), 1e-8) / T)
+        return iv_one(smiles[-1], k)
+    T = days / 365
+    sig0 = float(iv_at(0.0, T))
+    span = max(5 * sig0 * math.sqrt(T), 0.15)
+    K = S * np.exp(np.linspace(-span, span, 800))
+    C = _bs_call_v(S, K, T, r, iv_at(np.log(K / S), T))
+    sf = np.minimum.accumulate(np.clip(-math.exp(r * T) * np.gradient(C, K), 0, 1))
+    cdf = 1 - sf
+    qt = lambda q: float(np.interp(q, cdf, K))   # noqa
+    H = S * 0.85
+    p_drop = 1 - float(np.interp(H, K, sf))
+    sh = float(iv_at(math.log(0.85), T))
+    nu, b, st_ = r - 0.5 * sh ** 2, math.log(0.85), sh * math.sqrt(T)
+    touch = float(_ncdf((b - nu * T) / st_) + math.exp(2 * nu * b / sh ** 2) * _ncdf((b + nu * T) / st_))
+    bs_end = 1 - float(_ncdf((math.log(S / H) + (r - sh ** 2 / 2) * T) / st_))
+    if bs_end > 1e-9:
+        touch = min(1.0, max(p_drop, touch * p_drop / bs_end))
+    return dict(S=S, ivAtm=sig0, lo=qt(0.16), hi=qt(0.84), pDrop15=p_drop, pTouch15=touch,
+                skew=float(iv_at(math.log(0.9), T)) - sig0, n=len(df), exps=len(smiles))
+
+
+def optrisk_table(tickers, key, prices=None, days=30, workers=4):
+    from concurrent.futures import ThreadPoolExecutor
+    prices = prices or {}
+
+    def job(t):
+        try:
+            return t, optrisk_one(t, key, prices.get(t), days)
+        except Exception as ex:  # noqa
+            return t, dict(err=str(ex)[:80])
+    with ThreadPoolExecutor(max_workers=workers) as ex_:
+        res = list(ex_.map(job, tickers))
+    ok = [r for _, r in res if not r.get('err')]
+    sk = sorted(r['skew'] for r in ok)
+    sk_cut = sk[int(len(sk) * 0.75)] if len(sk) >= 4 else None
+    rows = []
+    for t, r in res:
+        if r.get('err'):
+            rows.append({'股票': t, '提醒': '— 無足夠選擇權（' + r['err'] + '）'})
+            continue
+        flags = []
+        if r['pDrop15'] >= 0.20:
+            flags.append('⚠️大波動（30天跌≥15%機率≥20%）')
+        if sk_cut is not None and r['skew'] >= sk_cut and r['skew'] > 0.03:
+            flags.append('🐻選擇權偏空（偏斜最陡的1/4）')
+        rows.append({'股票': t, '現價': round(r['S'], 2), '30天價平IV%': round(r['ivAtm'] * 100, 1),
+                     '30天68%區間': f"{r['lo']:,.1f}～{r['hi']:,.1f}", '區間幅度%': f"−{(1 - r['lo'] / r['S']) * 100:.0f}／+{(r['hi'] / r['S'] - 1) * 100:.0f}",
+                     '30天後跌≥15%機率': f"{r['pDrop15'] * 100:.0f}%", '30天內曾跌到−15%機率': f"{r['pTouch15'] * 100:.0f}%",
+                     '偏斜(90%價位IV−價平)': f"{r['skew'] * 100:+.1f}pt", '提醒': '　'.join(flags) or '—', '合約數': r['n']})
+    return pd.DataFrame(rows)
 
 
 def opt_factor_plan(files, topn, rb, years, notes=None):
@@ -7537,7 +7706,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-03d 因子前N名讀檔容錯'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-04b 選擇權回測：月選擇權＋換履約價補抓'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -8177,6 +8346,22 @@ def render_batch(st, ss, K):
             _dip = _fp[_fp['🔻動能回檔'] == '🔻']
             if len(_dip):
                 st.markdown('🔻 **正在回檔的中期強勢股**（可優先買）：' + '、'.join(f"{r['股票']} {r['名稱']}" for _, r in _dip.iterrows()))
+            # 2026-12-04 🧭 選擇權風險體檢（Massive 快照；只提醒）
+            _pgk = (ss.get('polygon_key') or '').strip()
+            _oc1, _oc2 = st.columns([1, 3])
+            if _oc1.button('🧭 選擇權風險體檢', key='optrisk_run', disabled=not _pgk,
+                           help='需要側欄的 Polygon（Massive）Key，且方案含選擇權快照（Options Starter 以上）；每檔約 2～10 次查詢'):
+                _tk = [str(x) for x in _fp['股票']] + [x.strip().upper() for x in (ss.get('factor_hold') or '').replace('，', ',').split(',') if x.strip()]
+                _px = {str(r['股票']): float(r['股價']) for _, r in _fp.iterrows() if pd.notna(r.get('股價'))}
+                with st.spinner(f'抓 {len(_tk)} 檔選擇權快照…'):
+                    ss['_optrisk'] = optrisk_table(list(dict.fromkeys(_tk)), _pgk, _px)
+                    ss['_optrisk_t'] = dt.datetime.now().strftime('%m/%d %H:%M')
+            _oc2.caption('看每檔接下來 30 天市場預期的波動區間、大跌機率、偏斜。⚠️大波動＝30天後跌≥15% 的市場機率≥20%（常是財報或重大事件前）；'
+                         '🐻選擇權偏空＝偏斜在這批裡最陡的 1/4。只提醒、不改選股（回測效果弱，t≈1.6～1.9）；換股時可把這幾檔延後或分批買。'
+                         '機率是風險中性（市場定價），下跌機率通常偏高。' + ('' if _pgk else '　→ 側欄先填 Polygon（Massive）API Key'))
+            if ss.get('_optrisk') is not None:
+                st.caption(f"🧭 選擇權風險體檢（{ss.get('_optrisk_t')}）")
+                st.dataframe(ss['_optrisk'], hide_index=True, use_container_width=True)
             # 2026-11-20 🔎 持股體檢
             _hold = st.text_input('🔎 持股體檢：輸入手上的美股代號（逗號分隔），看在這次全美股因子排名的位置', ss.get('factor_hold', ''), key='factor_hold_in',
                                   placeholder='例如 AEHR, BE, COHR, ARM, AXTI, UMC, HIMX')
