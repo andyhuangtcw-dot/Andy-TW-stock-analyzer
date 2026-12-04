@@ -1238,6 +1238,9 @@ def build_flag_row(b: Bars, e, bm, pc: PatternCache, vp_params=None, extras=None
     row['trust5'] = ex.get('trust5')
     row['foreign5'] = ex.get('foreign5')
     row['trustStreak3'] = ex.get('trustStreak3')
+    for k in ('buy3', 'buy3Streak', 'net3Pos'):   # 2026-12-04 三大法人同買
+        row[k] = ex.get(k)
+    row['hi20'] = int(e >= 19 and b.close[e] >= max(b.close[e - 19:e + 1]))   # 收盤創20日新高
     row['confluenceCount'] = confluence_count(row)
     row.update((extras or {}).get('tech') or tech_extras(b, e))
     info = dict(dm=dm, sig=sig, pb=pb, pt=pt, prof=prof, vps=vps, rs=rs, vr=vr)
@@ -1432,6 +1435,28 @@ def build_condition_flags(df: pd.DataFrame):
         F['融資使用率≥30%'] = _col(df, 'mgUse').ge(30)
     if has('mgDownPxUp'):
         F['融資減少但股價上漲(近20日)'] = eq1('mgDownPxUp')
+    # ── 2026-12-04 三大法人同買 × 融資（依「法人同買×融資維持率」回測：上市櫃成交值前300大、2023-04～2026-12）──
+    #   有效：高融資使用率(>30%) 20日超額 +1.27%；再加三大合計買超＋融資5日增 +2.06%（60日 +5.15%）；創20日新高 +1.03%；
+    #        大盤融資維持率低檔(<150%) 全部股票20日 +6.0%（基準 +2.3%）。無效：三大同買本身、低維持率、低使用率（皆負超額）
+    if has('mgUse'):
+        F['融資使用率<10%'] = _col(df, 'mgUse').lt(10)
+    if has('mgUp5'):
+        F['融資5日增加'] = eq1('mgUp5')
+    if has('buy3'):
+        F['三大法人當日同買'] = eq1('buy3')
+        F['三大法人連3日同買'] = _col(df, 'buy3Streak').ge(3)
+    if has('net3Pos'):
+        F['三大法人合計當日買超'] = eq1('net3Pos')
+    if has('hi20'):
+        F['收盤創20日新高'] = eq1('hi20')
+    if has('mktMrLow10'):
+        F[f'大盤融資維持率低檔(<{MKT_MR_LOW:g}%,近10日)'] = eq1('mktMrLow10')
+    if has('mgUse') and has('net3Pos') and has('mgUp5'):
+        F['★高融資使用率(≥30%)＋三大買超＋融資5日增'] = _col(df, 'mgUse').ge(30) & eq1('net3Pos') & eq1('mgUp5')
+    if has('buy3') and has('hi20'):
+        F['★三大連3日同買＋創20日新高'] = _col(df, 'buy3Streak').ge(3) & eq1('hi20')
+        if has('mktMrLow10'):
+            F['★大盤維持率低檔＋三大同買＋創20日新高'] = eq1('mktMrLow10') & eq1('buy3') & eq1('hi20')
     if has('fhChg20'):
         F['外資持股比例近20日增加≥1%'] = _col(df, 'fhChg20').ge(1)
         F['外資持股比例近20日減少≥1%'] = _col(df, 'fhChg20').le(-1)
@@ -2277,7 +2302,7 @@ def cf_feats_asof(ch, ds):
 
 # ── 2026-10-22 台股新增：進階籌碼（融資融券、外資持股、千張大戶、借券賣出）＋大盤期現貨籌碼 ──
 #    籌碼資料多半在當天收盤後才公布，一律只用評估日「前一個」交易日（含）以前的資料，批次與回測一致
-CHIP2_KEYS = ('pb', 'pbPct', 'dy', 'mgChg20', 'ssRatio', 'mgUse', 'mgDownPxUp', 'fhChg20', 'fhHigh250', 'fxOI', 'mktMgChg20')
+CHIP2_KEYS = ('pb', 'pbPct', 'dy', 'mgChg20', 'ssRatio', 'mgUse', 'mgUp5', 'mgDownPxUp', 'fhChg20', 'fhHigh250', 'fxOI', 'mktMgChg20', 'mktMr', 'mktMrLow10')
 # 2026-10-29：千張大戶（股權分級）、借券賣出 API 次數多、記憶體吃緊 → 不再抓取（函式保留備用）
 
 
@@ -2350,7 +2375,7 @@ def _prev_idx(dates, ds):
 def chip2_feats(b, e, H):
     """H：{'margin','fh','hold','sbl'} → 進階籌碼特徵（只用評估日前一天以前的資料）；沒抓的資料對應特徵為 None"""
     ds = b.date[e]
-    out = {k: None for k in ('mgChg20', 'ssRatio', 'mgUse', 'mgDownPxUp', 'fhChg20', 'fhHigh250', 'bigChg4w', 'pplChg4w', 'sblChg20')}
+    out = {k: None for k in ('mgChg20', 'ssRatio', 'mgUse', 'mgUp5', 'mgDownPxUp', 'fhChg20', 'fhHigh250', 'bigChg4w', 'pplChg4w', 'sblChg20')}
     m = H.get('margin')
     if m and m[0]:
         i = _prev_idx(m[0], ds)
@@ -2363,6 +2388,8 @@ def chip2_feats(b, e, H):
             out['ssRatio'] = ss[i] / mg[i] * 100
         if i >= 0 and lim[i] > 0:
             out['mgUse'] = mg[i] / lim[i] * 100
+        if i >= 5 and mg[i - 5] >= 100:   # 2026-12-04 融資餘額比5個交易日前增加
+            out['mgUp5'] = int(mg[i] > mg[i - 5])
     f = H.get('fh')
     if f and f[0]:
         i = _prev_idx(f[0], ds)
@@ -2388,9 +2415,27 @@ def chip2_feats(b, e, H):
     return out
 
 
+MKT_MR_LOW = 150.0   # 2026-12-04 大盤融資維持率低檔門檻（%）；近10個交易日曾低於就算低檔
+
+
+def fetch_mkt_maint(token, days_back):
+    """大盤融資維持率（FinMind TaiwanTotalExchangeMarginMaintenance）→ (日期, [維持率])"""
+    end = dt.date.today()
+    j = api_get(dict(dataset='TaiwanTotalExchangeMarginMaintenance', start_date=_ds(end - dt.timedelta(days=days_back)),
+                     end_date=_ds(end)), token)
+    rows = j.get('data') or []
+    if not rows:
+        return [], [np.array([])]
+    key = next((k for k in rows[0] if k != 'date' and _fnum(rows[0].get(k)) is not None), None)
+    agg = {str(r['date'])[:10]: _fnum(r.get(key)) for r in rows if key and _fnum(r.get(key)) is not None}
+    ds_ = sorted(agg)
+    return ds_, [np.array([agg[x] for x in ds_], dtype=float)]
+
+
 def mkt_chip_feats(ds, M):
-    """大盤期現貨籌碼：fxOI＝外資台指期淨未平倉口數；mktMgChg20＝整體融資餘額近20日變化%"""
-    out = {'fxOI': None, 'mktMgChg20': None}
+    """大盤期現貨籌碼：fxOI＝外資台指期淨未平倉口數；mktMgChg20＝整體融資餘額近20日變化%；
+    2026-12-04：mktMr＝大盤融資維持率（前一交易日）、mktMrLow10＝近10個交易日曾低於 MKT_MR_LOW"""
+    out = {'fxOI': None, 'mktMgChg20': None, 'mktMr': None, 'mktMrLow10': None}
     if not M:
         return out
     fo = M.get('fut')
@@ -2404,12 +2449,19 @@ def mkt_chip_feats(ds, M):
         v = tm[1][0]
         if i >= 20 and v[i - 20] > 0:
             out['mktMgChg20'] = (v[i] / v[i - 20] - 1) * 100
+    mm = M.get('mmr')
+    if mm and mm[0]:
+        i = _prev_idx(mm[0], ds)
+        v = mm[1][0]
+        if i >= 0:
+            out['mktMr'] = float(v[i])
+            out['mktMrLow10'] = int(bool((v[max(0, i - 9):i + 1] < MKT_MR_LOW).any()))
     return out
 
 
 def fetch_mkt_chip(token, days_back):
     M = {}
-    for k, fn_ in (('fut', fetch_fut_foreign_oi), ('tmg', fetch_total_margin)):
+    for k, fn_ in (('fut', fetch_fut_foreign_oi), ('tmg', fetch_total_margin), ('mmr', fetch_mkt_maint)):
         try:
             M[k] = fn_(token, days_back)
         except FinMindQuotaError:
@@ -2689,10 +2741,23 @@ def inst_flow_asof(daily, trust, foreign, dates, e):
     這5天都沒有法人資料時全部回傳 None"""
     ds = dates[max(0, e - 4):e + 1]
     if not any(d in daily for d in ds):
-        return dict(trust5=None, foreign5=None, trustStreak3=None)
+        return dict(trust5=None, foreign5=None, trustStreak3=None, buy3=None, buy3Streak=None, net3Pos=None)
     d3 = dates[max(0, e - 2):e + 1]
+
+    def _b3(d):   # 2026-12-04 三大法人同買：外資、投信、自營商（＝合計−外資−投信）當日皆買超
+        f_, t_ = foreign.get(d, 0), trust.get(d, 0)
+        return d in daily and f_ > 0 and t_ > 0 and (daily[d] - f_ - t_) > 0
+    stk = 0
+    for k in range(e, max(-1, e - 10), -1):
+        if _b3(dates[k]):
+            stk += 1
+        else:
+            break
+    de = dates[e]
     return dict(trust5=sum(trust.get(d, 0) for d in ds), foreign5=sum(foreign.get(d, 0) for d in ds),
-                trustStreak3=int(len(d3) == 3 and all(trust.get(d, 0) > 0 for d in d3)))
+                trustStreak3=int(len(d3) == 3 and all(trust.get(d, 0) > 0 for d in d3)),
+                buy3=int(_b3(de)) if de in daily else None, buy3Streak=stk if de in daily else None,
+                net3Pos=int(daily[de] > 0) if de in daily else None)
 
 
 def revenue_known_by(y, m, asof):
@@ -4046,9 +4111,7 @@ def us_risk_calc(H):
         ok += 1
         if (ch[-757:-1] < ch[-1]).mean() >= 0.8:
             on.append(nm)
-    sm, sp = ser.get('SMH'), ser.get('SPY')
-    f2 = lambda x: (x[-1] / np.nanmean(x[-200:]) - 1) * 100 if x is not None and np.isfinite(x[-1]) else None
-    return dict(n=len(on), of=ok, on=on, asof=base[-1], smh200=f2(sm), spy200=f2(sp))
+    return dict(n=len(on), of=ok, on=on, asof=base[-1])
 
 
 def us_risk_fetch(fmp_key):
@@ -4110,23 +4173,7 @@ def us_risk_lines(pred=None):
         v = '正常'
     return [f"・🌐 **美股外部風險燈 {R['n']}/{R['of']}**（美股 {R['asof']}）" + (f"：{'、'.join(R['on'])}" if R['on'] else '')
             + (f"　加權距200日線 {b200:+.1f}%" if b200 is not None else '') + f"　→ {v}"
-            + (f"（抓不到：{'、'.join(R['bad'])}）" if R.get('bad') else '')] + semi_lead_lines(R, b200)
-
-
-def semi_lead_lines(R, b200):
-    """2026-11-29 🔻 半導體領跌警戒（只提醒）：美股 SMH 跌破200日線、但加權還在200日線上。
-    台股代理指數（台積電40%＋其他等權）2018–2026 驗證：加權在線上時，這個情況之後60日內跌≥10% 機率約 83%（平常 17%）、
-    60日平均 −8.2%（平常 +5.0%）；2022/1、2025/2 都比加權跌破200日線早 10～24 個交易日。樣本只有約 35 天（2～3 次事件），
-    也有 2019、2023、2024 年的假警報"""
-    if R.get('smh200') is None:
-        return []
-    up = b200 is None or b200 > 0
-    if R['smh200'] < 0 and up:
-        return [f"・🔻 **半導體領跌警戒**：美股 SMH 距200日線 {R['smh200']:+.1f}%、加權仍在200日線上"
-                + (f" {b200:+.1f}%" if b200 is not None else '')
-                + " → 歷史上加權之後60日內跌≥10% 機率約 83%（平常 17%）、60日平均 −8%；2022、2025 都比加權跌破200日線早 2～5 週"
-                "（樣本少、也有假警報；只提醒，不調整建議持股）"]
-    return [f"・🔻 半導體領跌警戒：未觸發（SMH 距200日線 {R['smh200']:+.1f}%" + (f"、加權 {b200:+.1f}%" if b200 is not None else '') + '）']
+            + (f"（抓不到：{'、'.join(R['bad'])}）" if R.get('bad') else '')]
 
 
 def market_guide_lines(mt, kp, pred=None):
@@ -6695,7 +6742,7 @@ def parse_stocks(txt):
     return [s.strip() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-11-29 半導體領跌警戒'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-04 三大法人同買×融資回測條件'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
