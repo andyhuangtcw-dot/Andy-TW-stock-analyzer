@@ -140,6 +140,7 @@ class Smile:
 def chain_to_df(chain: list[dict], S: float, r: float, today: date,
                 max_spread: float = 0.5, min_oi: int = 0) -> pd.DataFrame:
     rows = []
+    stat = {"原始合約": len(chain), "非OTM": 0, "OI不足": 0, "價差過大": 0, "無IV也無價格": 0}
     for o in chain:
         d = o.get("details") or {}
         q = o.get("last_quote") or {}
@@ -149,27 +150,37 @@ def chain_to_df(chain: list[dict], S: float, r: float, today: date,
             cp = d["contract_type"]
         except Exception:
             continue
-        bid, ask = q.get("bid") or 0, q.get("ask") or 0
-        if bid <= 0 or ask <= 0 or ask < bid:
-            continue
-        mid = (bid + ask) / 2
-        if (ask - bid) / mid > max_spread:
-            continue
-        oi = o.get("open_interest") or 0
-        if oi < min_oi:
-            continue
-        T = max((exp - today).days, 0.5) / 365.0
         # 只留 OTM（smile 由 OTM 組成）
         if (cp == "call" and K < S) or (cp == "put" and K > S):
+            stat["非OTM"] += 1
             continue
+        oi = o.get("open_interest")
+        if oi is not None and oi < min_oi:     # 沒有 OI 欄位就不過濾
+            stat["OI不足"] += 1
+            continue
+        # 價格：有報價用中價（並檢查價差）；無報價（Starter/Developer 方案）改用成交價/收盤價
+        bid, ask = q.get("bid") or 0, q.get("ask") or 0
+        mid = None
+        if bid > 0 and ask >= bid:
+            mid = (bid + ask) / 2
+            if (ask - bid) / mid > max_spread:
+                stat["價差過大"] += 1
+                continue
+        else:
+            mid = ((o.get("last_trade") or {}).get("price")
+                   or (o.get("day") or {}).get("close") or None)
+        T = max((exp - today).days, 0.5) / 365.0
         iv = o.get("implied_volatility")
         if not iv or iv <= 0 or iv > 5:
-            iv = implied_vol(mid, S, K, T, r, cp)
+            iv = implied_vol(mid, S, K, T, r, cp) if mid else None
         if not iv:
+            stat["無IV也無價格"] += 1
             continue
         rows.append(dict(expiry=exp, T=T, K=K, cp=cp, mid=mid, iv=float(iv), oi=oi,
                          k=math.log(K / S)))
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    df.attrs["stat"] = stat
+    return df
 
 
 def fit_smiles(df: pd.DataFrame, S: float, min_points: int = 6) -> list[Smile]:
@@ -257,7 +268,12 @@ def analyze(chain, S, targets, days, r=0.04, today=None, max_spread=0.5, min_oi=
     today = today or date.today()
     df = chain_to_df(chain, S, r, today, max_spread, min_oi)
     if df.empty:
-        raise ValueError("過濾後沒有可用合約（可放寬價差 / OI 條件）")
+        st_ = df.attrs.get("stat", {})
+        if st_.get("原始合約", 0) == 0:
+            raise ValueError("API 沒回傳任何合約：請確認代號、方案是否含 Options Snapshot")
+        raise ValueError("過濾後沒有可用合約。篩選統計：" +
+                         "、".join(f"{k} {v}" for k, v in st_.items()) +
+                         "。若多為「無IV也無價格」，代表方案不含 IV/報價或非交易時段資料為空。")
     smiles = fit_smiles(df, S)
     if not smiles:
         raise ValueError("沒有任何到期日有足夠合約可擬合 smile")
