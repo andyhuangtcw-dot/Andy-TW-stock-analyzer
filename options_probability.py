@@ -31,7 +31,15 @@ from datetime import date, datetime, timedelta
 import numpy as np
 import pandas as pd
 import requests
-from scipy.stats import norm
+
+_erf = np.vectorize(math.erf, otypes=[float])
+
+
+class norm:  # 取代 scipy.stats.norm，免額外依賴
+    @staticmethod
+    def cdf(x):
+        r = 0.5 * (1.0 + _erf(np.asarray(x, float) / math.sqrt(2.0)))
+        return float(r) if np.ndim(r) == 0 else r
 
 BASE_URL = "https://api.massive.com"
 
