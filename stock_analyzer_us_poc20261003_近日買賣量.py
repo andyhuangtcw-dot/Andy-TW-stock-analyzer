@@ -7168,6 +7168,58 @@ def pick_candidate(r, K):
                 or (isnum(rw.get('rs12_1')) and rw['rs12_1'] <= -20))
 
 
+LITE_KEYS = ('px', 'ind', 'p60', 'rocket')   # 2026-12-05 全市場分批：非候選股多留這幾個欄位，因子選股才能在全市場排名
+
+
+def lite_extra(r):
+    """全市場分批時，非候選股丟掉K線前先留：收盤價、產業、近60日漲幅、🚀修正期強勢"""
+    out = dict(px=None, ind=r.get('industry') or r.get('sector') or '', p60=None, rocket=False)
+    try:
+        c = r['bars'].close
+        out['px'] = float(c[-1])
+        out['p60'] = (c[-1] / c[-61] - 1) * 100 if len(c) > 61 and c[-61] > 0 else None
+        out['rocket'] = bool(rocket_flag(r.get('row') or {}, r['bars']))
+    except Exception:  # noqa
+        pass
+    return out
+
+
+def lite_factor_frame(pool, K):
+    """2026-12-05 全市場分批跑完後，用「全部股票」（候選＋摘要列）組因子選股要的欄位；
+    以前因子選股只在本月建議候選股（命中 S／W）裡排名，等於沒有全市場排名"""
+    vx = next((p['row'].get('vix') for p in pool if isnum((p.get('row') or {}).get('vix'))), None)
+    recs = []
+    for p in pool:
+        rw = p.get('row') or {}
+        if not isnum(rw.get('rs6_1')):
+            continue
+        if p.get('bars') is not None:
+            ex = lite_extra(p)
+        else:
+            ex = {k: p.get(k) for k in LITE_KEYS}
+        g = lambda f: rw.get(f) if isnum(rw.get(f)) else None
+        sec = ex.get('ind') or p.get('industry') or (_ind_load().get(p['stockId']) or ['', ''])[0] or ''
+        recs.append({'類股': sec, '股票': p['stockId'], '名稱': (p.get('name') or '') + top30_tags(rw), '股價': ex.get('px'),
+                     '_rs6': g('rs6_1'), '_rs12': g('rs12_1'), '_accr': g('accr'), '_drop5': g('drop5'), '_bbpos': g('bbPos'), '_hi52': g('high52Dist'),
+                     '_vol': g('ivol60'), '_beta': g('beta60'), '_vix': g('vix') if g('vix') is not None else vx,
+                     '_fs': g('fscore'), '_fsp': g('fscorePrev'), '_chase': bool(matched_combos(rw, FACTOR_CHASE_COMBOS)),
+                     '_sec': sec, '_p60': ex.get('p60'), '_cmf': g('cmf20'), '_pdi': g('plusDI'), '_v3': g('vol3Ratio'),
+                     '_rocket': bool(ex.get('rocket'))})
+    return pd.DataFrame(recs)
+
+
+# 2026-12-05 全市場分批自動跑：自動勾選選股規則用到的資料（按鈕 on_click 先改勾選框，畫面上也會打勾）
+#   fq＝💎財報品質（應計比率／F分數／毛利率年增：因子選股、S8、營運雙優、⚠️毛利率年減）
+#   sector＝🏭類股（S7「所屬類股近6個月弱於大盤」）；rev＋pxyoy＝📈營收／💹均價YoY（#／M 組合的乖離度、均價YoY）
+#   不自動勾：🎯目標價（只有1個飆股組合用到，三年驗證無效、每檔多1～3次API）、🧾評等／內部人（沒有組合用到）、📐P/E區間（只顯示）
+FM_REQUIRED_FLAGS = ('fq', 'sector', 'rev', 'pxyoy')
+
+
+def fm_flags_on():
+    for k in FM_REQUIRED_FLAGS:
+        st.session_state['x_' + k] = True
+
+
 FULL_CHUNK = 200   # 2026-11-12 全市場分批：每批幾檔（降低記憶體）
 
 
@@ -7231,7 +7283,8 @@ def fm_ckpt_bytes(state):
     import gzip
     st_ = dict(state)
     st_['pool'] = [dict(stockId=p['stockId'], name=p.get('name'), total=p.get('total'),
-                        row={k: v for k, v in (p.get('row') or {}).items() if not k.startswith('_')}) for p in state.get('pool') or []]
+                        row={k: v for k, v in (p.get('row') or {}).items() if not k.startswith('_')},
+                        **{k: p.get(k) for k in LITE_KEYS if k in p}) for p in state.get('pool') or []]
     return gzip.compress(json.dumps(st_, ensure_ascii=False, default=_json_default).encode('utf-8'))
 
 
@@ -7274,7 +7327,7 @@ def full_market_analyze(stocks, token, days, use_rt, ex_flags, vpp, delay, K, ch
             if pick_candidate(r, K) or r['stockId'] in _held:   # 2026-11-08 持股也留完整結果（報酬監控＋換股檢查要用）
                 cands.append(r)
             else:
-                pool.append(dict(stockId=r['stockId'], name=r['name'], total=r['total'], row=r['row'], lite=True))
+                pool.append(dict(stockId=r['stockId'], name=r['name'], total=r['total'], row=r['row'], lite=True, **lite_extra(r)))   # 2026-12-05 因子選股／預估區間用
         done.extend(str(x) for x in part)
         if on_batch:
             try:
@@ -7791,7 +7844,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-05 📏股價預估區間（20日，回測校準）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-05c 全市場自動跑：自動勾選財報品質／類股／營收／均價YoY'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -7910,15 +7963,16 @@ def main():
             st.selectbox('股票池', ['全美股（約2000檔）', 'S&P 500', 'Nasdaq-100'], key='fm_univ')
             st.number_input('每批檔數', 50, 800, FULL_CHUNK, 50, key='fm_chunk', help='每批算完只留本月建議候選股的完整結果，其他股票丟掉K線只留摘要')
             st.caption('依序分批分析整個股票池（上面勾的API選項一樣適用），最後只保留本月建議候選股，'
-                       '「📦 本月建議組合」就是全市場前20檔。全美股約2000檔，每檔約3～6次API，時間看每分鐘上限。')
+                       '「📦 本月建議組合」就是全市場前20檔。全美股約2000檔，自動勾選後每檔約9～12次API（FMP Premium 750次/分約30～40分鐘），時間看每分鐘上限。')
             st.file_uploader('📂 從進度檔接續／合併（可一次選多個檔，例如上市＋上櫃結果檔；上傳後再按開始）', type=['gz', 'json'], key='fm_resume', accept_multiple_files=True,
                              help='全市場分批每跑完一批，畫面會出現「💾 下載進度檔」。App 因記憶體超限重開時，結果會消失；把最後下載的進度檔傳到這裡再按開始，'
                                   '已分析的股票不用重跑（候選股會重新分析，數量少）。全部跑完的結果檔也可以傳，幾分鐘就能還原本月建議組合。')
-            run_full = st.button('🌐 開始全市場分批分析', use_container_width=True, key='run_full')
+            st.caption('▶️ 按開始會自動勾選：💎 財報品質、🏭 類股狀態、📈 營收YoY、💹 均價YoY（選股規則都會用到）；🎯 目標價、🧾 評等／內部人不必勾')
+            run_full = st.button('🌐 開始全市場分批分析', use_container_width=True, key='run_full', on_click=fm_flags_on)
             _fmm = fm_ckpt_meta() if os.path.exists(FM_CKPT_FILE) else None
             if _fmm:
                 if st.button(f"♻️ 還原／接續上次全市場分析（{_fmm.get('time')}，已分析 {_fmm.get('done', 0):,} 檔、候選 {_fmm.get('cand', 0)} 檔）",
-                             use_container_width=True, key='fm_restore'):
+                             use_container_width=True, key='fm_restore', on_click=fm_flags_on):
                     run_full = True
                     ss['fm_restore_go'] = True
                 else:
@@ -8145,7 +8199,7 @@ def main():
                                            file_name=f'全市場進度_{_univ_tag()}_{dt.date.today():%Y%m%d}_{len(state["done"])}檔.json.gz', mime='application/gzip',
                                            key=f'fm_ck_{_ckn[0]}_{int(time.time())}', on_click='ignore', use_container_width=True)
                 # 2026-11-12 本月建議要用的財報品質（毛利率年減排除、營運雙優等）一律打開
-                ex_flags = dict(ex_flags, fq=True)
+                ex_flags = dict(ex_flags, **{k: True for k in FM_REQUIRED_FLAGS})   # 2026-12-05 選股規則用到的資料全部打開
                 cands, pool = full_market_analyze(stocks, token, days, use_rt, ex_flags, vpp, req_delay, K,
                                                   int(ss.get('fm_chunk') or FULL_CHUNK), _log, _prog, names=names, resume=_resume, on_batch=_on_batch)
                 prog.empty()
@@ -8403,7 +8457,11 @@ def render_batch(st, ss, K):
         except Exception as _e:  # noqa
             ss['_risk_lights'] = dict(err=str(_e)[:60])
         ss['_risk_lights_day'] = _rk
-    _fp, _nac = factor_picks(df, regime=_reg)
+    # 2026-12-05 全市場分批：因子選股改在「全部股票」排名（以前只在命中 S／W 的候選股裡排）
+    _dff = lite_factor_frame((ss.get('batch') or {}).get('pool') or [], K) if (ss.get('batch') or {}).get('full') else df
+    if _dff is None or not len(_dff):
+        _dff = df
+    _fp, _nac = factor_picks(_dff, regime=_reg)
     if _fp is not None and len(_fp):
         with st.expander(f'📅 每月因子選股（半年動能＋應計比率低，前 {len(_fp)} 檔、等比、每月換一次）', expanded=True):
             st.markdown(f"**大盤狀態：{ {'正常': '🟢 正常', '急跌': '🔴 急跌', 'V反彈': '🟡 急跌後反彈期'}.get(_reg, _reg)}**（{_reginfo}）— "
@@ -8424,8 +8482,8 @@ def render_batch(st, ss, K):
                        '🚀修正期強勢＝大盤跌破60日線時，中期＋半年都強、近10天急跌過≥8% 但仍強於大盤（W13＋W16＋W14）：歷史上最常見的飆股起漲型態，之後60日超額約 +8～+10%，短線跌8% 不要急著賣。'
                        '⚠️飆股過熱＝近60日已漲≥50%、CMF 或 +DI 偏高（前20%）但近3日沒爆量：之後續航較弱，只提醒不排除，可少買或下次換股優先換掉。'
                        '排名是在這次分析的股票裡算：請用全美股A／B 這類大股票池，並勾「💎 財報品質＋P/E位階」。只有兩段樣本，實際預期年化約 18～25%。')
-            if _nac < max(5, len(df) * 0.3):
-                st.warning(f'⚠️ 只有 {_nac}／{len(df)} 檔有應計比率（沒勾「💎 財報品質＋P/E位階」？），目前排名主要只看半年動能，回撤會比較深')
+            if _nac < max(5, len(_dff) * 0.3):
+                st.warning(f'⚠️ 只有 {_nac}／{len(_dff)} 檔有應計比率（沒勾「💎 財報品質＋P/E位階」？），目前排名主要只看半年動能，回撤會比較深')
             _fc = [c for c in ('排名', '🔻動能回檔', '🚀修正期強勢', '⚠️飆股過熱', '股票', '名稱', '類股', '股價', '因子分數', 'F分數', '半年動能(勝大盤pp)', '應計比率%', '權重%') if c in _fp.columns]
             st.dataframe(_fp[_fc], hide_index=True, use_container_width=True)
             _dip = _fp[_fp['🔻動能回檔'] == '🔻']
@@ -8452,10 +8510,10 @@ def render_batch(st, ss, K):
                                   placeholder='例如 AEHR, BE, COHR, ARM, AXTI, UMC, HIMX')
             if _hold.strip():
                 ss['factor_hold'] = _hold
-                _hc = factor_holding_check(df, _hold.replace('，', ',').split(','))
+                _hc = factor_holding_check(_dff, _hold.replace('，', ',').split(','))
                 if _hc is not None:
-                    if len(df) < 300:
-                        st.warning(f'⚠️ 這次只分析 {len(df)} 檔，排名只在這些股票之間比；要用全美股A／B（約 1,000 檔以上）排名才有意義')
+                    if len(_dff) < 300:
+                        st.warning(f'⚠️ 這次只分析 {len(_dff)} 檔，排名只在這些股票之間比；要用全美股A／B（約 1,000 檔以上）排名才有意義')
                     st.dataframe(_hc, hide_index=True, use_container_width=True)
                     st.caption('十年回測（大盤急跌、個股已跌≥50% 時）：因子排名前30% 之後120日平均 +59～+78%，中間40% 只有 +8～+11%，後30% +26～+30%（同期大盤 +17～+26%）。'
                                '前30% 續抱；其餘考慮換成上面的因子選股20檔，大跌當天不要換、分 2～3 次換。有融資先降槓桿。只是回測統計，不保證未來。')
@@ -8469,7 +8527,7 @@ def render_batch(st, ss, K):
                 _ivm = {}
                 if ss.get('_optrisk') is not None and '30天價平IV%' in ss['_optrisk'].columns:
                     _ivm = {str(a).upper(): float(b) for a, b in zip(ss['_optrisk']['股票'], ss['_optrisk']['30天價平IV%']) if pd.notna(b)}
-                _prt = prange_table(df, _pr_ids, _ivm)
+                _prt = prange_table(_dff, _pr_ids, _ivm)
                 if _prt is not None and len(_prt):
                     st.dataframe(_prt, hide_index=True, use_container_width=True)
                 if _reg != '正常' or ((ss.get('_spy_tv') or {}).get('d200') or 0) < 0:
