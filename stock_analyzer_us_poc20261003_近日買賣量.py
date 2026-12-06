@@ -7216,8 +7216,9 @@ FM_REQUIRED_FLAGS = ('fq', 'sector', 'rev', 'pxyoy')
 
 
 def fm_flags_on():
+    import streamlit as _st   # streamlit 只在 main() 裡 import 成 st，這裡要自己 import
     for k in FM_REQUIRED_FLAGS:
-        st.session_state['x_' + k] = True
+        _st.session_state['x_' + k] = True
 
 
 FULL_CHUNK = 200   # 2026-11-12 全市場分批：每批幾檔（降低記憶體）
@@ -7844,7 +7845,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-05c 全市場自動跑：自動勾選財報品質／類股／營收／均價YoY'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-05d 修正自動勾選 NameError'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
