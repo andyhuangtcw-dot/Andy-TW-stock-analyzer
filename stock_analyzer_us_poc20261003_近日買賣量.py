@@ -6406,6 +6406,89 @@ def factor_holding_check(df, ids):
     return pd.DataFrame(rows)
 
 
+# 2026-12-05 📏 股價預估區間：不猜單一價位，給「20 個交易日後的 10%／50%／90% 位置」。
+# 波動 σ（年化）＝ √[(Beta60 × VIX)² ＋ 特有波動60²]；有跑🧭選擇權風險體檢就改用該檔的價平隱含波動。
+# 區間倍數用回測校準（不是常態分布假設）：2024/11～2026/10 美股 67.5 萬筆，報酬 ln(1+ret20d)／(σ√(20/252)) 的分位數。
+# 驗證：前一半資料校準、後一半測，實際落在 10%～90% 區間 78.6%（目標 80%）；用選擇權 IV 當 σ（S&P 500 1.9 萬筆）81.8%。
+# 因子十分組只讓中心偏移 ≤0.5%／20日（第10組 20日均報酬比全體多 +0.4pp），遠小於波動，所以中心≈現價。
+# 大盤崩跌時會失準：2008/09～2009/03 實際跌破下緣 25.5%（應 10%）；2009 反彈期跌破只有 1%。
+PRANGE_ZQ = ((0.05, -1.664), (0.10, -1.234), (0.25, -0.611), (0.50, 0.012), (0.75, 0.613), (0.90, 1.168), (0.95, 1.533))
+PRANGE_DEC_EX = (-0.16, -0.15, -0.12, -0.24, -0.01, 0.04, -0.08, 0.03, 0.28, 0.40)   # 因子十分組 20日均報酬－全體（pp）
+PRANGE_DAYS = 20
+
+
+def prange_sigma(ivol, beta, vix, iv=None):
+    """年化波動（小數）：優先用選擇權價平 IV（%），否則 Beta×VIX 與特有波動合成"""
+    if isnum(iv) and iv > 0:
+        return min(max(iv / 100, 0.08), 3.0)
+    if not isnum(ivol):
+        return None
+    b = min(max(beta, -1), 4) if isnum(beta) else 1.0
+    v = vix if isnum(vix) and vix > 0 else 18.0
+    return min(max(math.sqrt((b * v / 100) ** 2 + (min(max(ivol, 5), 300) / 100) ** 2), 0.10), 3.0)
+
+
+def prange_cdf(z):
+    """校準過的 z 累積機率（表內線性內插，表外用常態尾巴接）"""
+    q = PRANGE_ZQ
+    if z <= q[0][1]:
+        return q[0][0] * _ncdf(z) / _ncdf(q[0][1])
+    if z >= q[-1][1]:
+        return 1 - (1 - q[-1][0]) * (1 - _ncdf(z)) / (1 - _ncdf(q[-1][1]))
+    for (p0, z0), (p1, z1) in zip(q, q[1:]):
+        if z0 <= z <= z1:
+            return p0 + (p1 - p0) * (z - z0) / (z1 - z0)
+    return 0.5
+
+
+def prange_one(S, sig, days=PRANGE_DAYS):
+    """→ dict(p10, p50, p90, pDn10, pUp10)；S 現價、sig 年化波動（小數）"""
+    if not (isnum(S) and S > 0 and isnum(sig) and sig > 0):
+        return None
+    st_ = sig * math.sqrt(days / 252)
+    zq = dict(PRANGE_ZQ)
+    return dict(p10=S * math.exp(zq[0.10] * st_), p50=S * math.exp(zq[0.50] * st_), p90=S * math.exp(zq[0.90] * st_),
+                pDn10=prange_cdf(math.log(0.9) / st_), pUp10=1 - prange_cdf(math.log(1.1) / st_))
+
+
+def prange_table(df, ids, ivmap=None):
+    """df＝分析結果（含 股票／股價／_vol／_beta／_vix／_rs6／_accr）；ids＝要估的股票；ivmap＝{股票: 選擇權價平IV%}"""
+    if df is None or not len(df):
+        return None
+    ivmap = ivmap or {}
+    d = df.copy()
+    r6 = pd.to_numeric(d.get('_rs6'), errors='coerce') if '_rs6' in d.columns else pd.Series(np.nan, index=d.index)
+    ac = pd.to_numeric(d.get('_accr'), errors='coerce') if '_accr' in d.columns else pd.Series(np.nan, index=d.index)
+    f = (r6.rank(pct=True) + (-ac).rank(pct=True).fillna(0.5)) / 2
+    dec = np.ceil(f.rank(pct=True) * 10).clip(1, 10)
+    key = d['股票'].astype(str).str.upper()
+    rows = []
+    for t in ids:
+        t = str(t).strip().upper()
+        m = d[key == t]
+        if not len(m):
+            rows.append({'股票': t, '說明': '— 不在這次分析的股票裡'})
+            continue
+        i = m.index[0]
+        r = m.iloc[0]
+        S = pd.to_numeric(r.get('股價'), errors='coerce')
+        iv = ivmap.get(t)
+        sig = prange_sigma(r.get('_vol'), r.get('_beta'), r.get('_vix'), iv)
+        o = prange_one(S, sig)
+        if o is None:
+            rows.append({'股票': t, '名稱': r.get('名稱', ''), '說明': '— 缺股價或波動資料'})
+            continue
+        dc = int(dec.loc[i]) if pd.notna(dec.loc[i]) else None
+        rows.append({'股票': t, '名稱': r.get('名稱', ''), '現價': round(float(S), 2),
+                     '年化波動%': round(sig * 100, 0), '波動來源': '選擇權IV' if isnum(iv) and iv > 0 else '歷史',
+                     '20日後 10%位置': round(o['p10'], 2), '中位數': round(o['p50'], 2), '90%位置': round(o['p90'], 2),
+                     '區間幅度%': f"−{(1 - o['p10'] / S) * 100:.0f}／+{(o['p90'] / S - 1) * 100:.0f}",
+                     '跌≥10%機率': f"{o['pDn10'] * 100:.0f}%", '漲≥10%機率': f"{o['pUp10'] * 100:.0f}%",
+                     '因子十分組': (f'第{dc}組' if dc else '—'),
+                     '該組歷史20日超額pp': (f'{PRANGE_DEC_EX[dc - 1]:+.2f}' if dc else '—')})
+    return pd.DataFrame(rows)
+
+
 def factor_picks(df, n=FACTOR_N, regime='正常'):
     """2026-11-20 美股每月因子選股（台股 B方案那種追短線強勢在美股無效，改用中期動能＋財報品質）：
     分數＝「半年動能（6-1月勝大盤）」百分位 與「應計比率低（獲利來自現金）」百分位 的平均，取前 n 檔、等比、每月換一次。
@@ -6616,6 +6699,8 @@ def summary_frame(results, extras_flags, K, live=None):
         rec['S+W命中數'] = len(ms) + len(mw)   # 2026-11-09 ⭐精選5 用
         rec['_vol'] = _rw.get('ivol60') if isnum(_rw.get('ivol60')) else None
         rec['_b60'] = _rw.get('benchmarkAbove60')
+        rec['_beta'] = _rw.get('beta60') if isnum(_rw.get('beta60')) else None   # 2026-12-05 📏股價預估區間
+        rec['_vix'] = _rw.get('vix') if isnum(_rw.get('vix')) else None
         rec['_chase'] = bool(matched_combos(_rw, FACTOR_CHASE_COMBOS))   # 2026-11-20 因子選股排除追高組合
         try:   # 2026-11-21 ⚠️飆股過熱：近60日漲幅、CMF、+DI、近3日量能比
             _bc = r['bars'].close
@@ -7706,7 +7791,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-04b 選擇權回測：月選擇權＋換履約價補抓'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-05 📏股價預估區間（20日，回測校準）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -8374,6 +8459,25 @@ def render_batch(st, ss, K):
                     st.dataframe(_hc, hide_index=True, use_container_width=True)
                     st.caption('十年回測（大盤急跌、個股已跌≥50% 時）：因子排名前30% 之後120日平均 +59～+78%，中間40% 只有 +8～+11%，後30% +26～+30%（同期大盤 +17～+26%）。'
                                '前30% 續抱；其餘考慮換成上面的因子選股20檔，大跌當天不要換、分 2～3 次換。有融資先降槓桿。只是回測統計，不保證未來。')
+            # 2026-12-05 📏 股價預估區間（20 個交易日）
+            with st.container(border=True):
+                st.markdown('**📏 股價預估區間（20 個交易日後）**：不是目標價，是「80% 機率落在這裡」的範圍')
+                _pr_in = st.text_input('其他要估的股票（逗號分隔，需在這次分析的股票裡；空白＝因子選股＋持股體檢）', ss.get('prange_ids', ''), key='prange_in')
+                ss['prange_ids'] = _pr_in
+                _pr_ids = [x.strip().upper() for x in _pr_in.replace('，', ',').split(',') if x.strip()] or \
+                    list(dict.fromkeys([str(x) for x in _fp['股票']] + [x.strip().upper() for x in (ss.get('factor_hold') or '').replace('，', ',').split(',') if x.strip()]))
+                _ivm = {}
+                if ss.get('_optrisk') is not None and '30天價平IV%' in ss['_optrisk'].columns:
+                    _ivm = {str(a).upper(): float(b) for a, b in zip(ss['_optrisk']['股票'], ss['_optrisk']['30天價平IV%']) if pd.notna(b)}
+                _prt = prange_table(df, _pr_ids, _ivm)
+                if _prt is not None and len(_prt):
+                    st.dataframe(_prt, hide_index=True, use_container_width=True)
+                if _reg != '正常' or ((ss.get('_spy_tv') or {}).get('d200') or 0) < 0:
+                    st.warning('⚠️ 大盤不在正常狀態：2008/09～2009/03 崩跌期，實際跌破「10%位置」的比例是 25%（正常 10%），下緣要再往下看')
+                st.caption('做法：年化波動＝√[(Beta60×VIX)²＋特有波動²]（有跑🧭選擇權風險體檢就改用該檔選擇權價平 IV）；區間倍數用 2024/11～2026/10 美股 67.5 萬筆回測校準，'
+                           '樣本外實際落在 10%～90% 之間 78.6%（目標 80%），用選擇權 IV 81.8%。因子分數只讓中心偏移 ≤0.5%／20日，遠小於波動，所以中位數≈現價：'
+                           '因子選股的優勢是「一籃子平均多賺」，不是讓單一檔變好猜。用途：比較哪檔波動大、決定部位大小與停損距離（例如跌≥10%機率 30% 的股票少買一點）。'
+                           '2009 反彈期跌破下緣只有 1%、2008 崩跌 25%：大盤狀態影響遠大於個股。')
             if st.button(f'📥 這 {len(_fp)} 檔存成「因子選股20」清單（覆蓋）', key='factor_to_list'):
                 ss['lists']['因子選股20'] = [str(x) for x in _fp['股票']]
                 save_custom_lists(ss['lists'])
