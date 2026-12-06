@@ -1507,6 +1507,9 @@ def build_condition_flags(df: pd.DataFrame):
         # 2026-10-03 台股三年回測：飆股率6.0%（基準3.6%）、t(依日)6.1，但勝率略低於基準
         F['DMI趨勢增強(+DI>-DI、ADX≥25且>ADXR)'] = (_col(df, 'plusDI').gt(_col(df, 'minusDI')) & _col(df, 'adx').ge(25)
                                               & _col(df, 'adx').gt(_col(df, 'adxr')))
+    if has('adx') and has('adxr') and has('plusDI') and has('net3Pos'):   # 2026-12-05 五段回測 4 段為正
+        F['★DMI趨勢增強＋三大合計當日買超'] = (_col(df, 'plusDI').gt(_col(df, 'minusDI')) & _col(df, 'adx').ge(25)
+                                        & _col(df, 'adx').gt(_col(df, 'adxr')) & eq1('net3Pos'))
     if any(has(f) for f in PH_FIELDS):
         for pid, name in PATTERN_DEFS:
             F[name + '剛形成'] = eq1('ph_' + pid)
@@ -5617,7 +5620,16 @@ def summary_frame(results, extras_flags, K, live=None):
             if isnum(rw2.get('mgChg20')) and rw2['mgChg20'] >= 20: sig.append('✅融資增')
             if isnum(rw2.get('fhChg20')) and rw2['fhChg20'] <= -1: sig.append('⚠️外資減')
             if isnum(rw2.get('mgChg20')) and rw2['mgChg20'] <= -20: sig.append('⚠️融資減')
+            # 2026-12-05 五段回測（2022空頭～2026下半）：融資使用率≥30% 20日超額 −2.55／−0.43／−0.17／+1.93／−0.60，只有多頭為正
+            rec['融資使用率%'] = f1('mgUse')
+            if isnum(rw2.get('mgUse')) and rw2['mgUse'] >= 30: sig.append('⚠️融資使用≥30%')
             rec['籌碼訊號'] = ' '.join(sig)
+        # 2026-12-05 五段回測：DMI趨勢增強＋三大法人合計當日買超 20日超額 +0.31／+1.05／+0.39／+1.03／−0.10（4段正，每段不輸單用DMI）
+        #   要勾「三大法人」才有當日合計買超（net3Pos）；三大「同買／連買」配朱家泓指標不穩定，不標示
+        _rw3 = r['row']
+        if (_rw3.get('net3Pos') == 1 and isnum(_rw3.get('plusDI')) and isnum(_rw3.get('minusDI')) and isnum(_rw3.get('adx'))
+                and isnum(_rw3.get('adxr')) and _rw3['plusDI'] > _rw3['minusDI'] and _rw3['adx'] >= 25 and _rw3['adx'] > _rw3['adxr']):
+            rec['籌碼訊號'] = ((rec.get('籌碼訊號') or '') + ' ✅DMI＋三大買超').strip()
         if extras_flags.get('rev'):
             rv = r.get('revRange')
             rec['營收YoY%(最新)'] = rv[-1]['yoy'] if rv else None
@@ -6742,7 +6754,7 @@ def parse_stocks(txt):
     return [s.strip() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-04 三大法人同買×融資回測條件'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-05 ⚠️融資使用≥30%＋✅DMI三大買超標示'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
