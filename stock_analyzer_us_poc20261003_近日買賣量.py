@@ -6552,6 +6552,47 @@ def stable_picks(dff, exclude=(), n=STABLE_N):
     return d.loc[out]
 
 
+# 2026-12-08 🧭 依局勢自動配置（建議）
+#   🔴 空頭（SPY 在 200 日線下且 200 日線 20 天內往下彎）→ 50% 因子前10（全市場）＋50% 現金
+#   💻 科技領漲（QQQ 近 60 日報酬勝 SPY）→ 60% 因子前10（全市場・排除⚠️高風險）＋40% QQQ
+#   🟡 科技轉弱（其他）→ 100% 因子前10（全市場）
+#   回測（全期約年化／平均回撤／最差回撤）：舊資料 19 段 2017～2026：+25.6%／−8.6%／−24.9%（因子前10 +23.8%／−12.3%／−31.1%；組合B +21.4%／−9.5%／−25.8%）
+#            新資料 3 段 2021/12～2023/06（含 2022 空頭、有 F 分數）：+14.9%／−8.0%／−10.7%（組合B +3.7%／−11.8%／−17.2%）
+#   比較過：轉弱時仍放 20% QQQ＋10% 飆股 → 19 段 +23.3%、新 3 段 +7.3%；所以轉弱時全放因子股、不放飆股
+#   ⚠️ 三個狀態的切法是看過這些資料後選的，仍屬樣本內，之後新段落要繼續驗證
+def alloc_state(insured, rel60):
+    if insured:
+        return '空頭'
+    if isnum(rel60) and rel60 > 0:
+        return '科技領漲'
+    return '科技轉弱'
+
+
+def alloc_auto(fp_cur, fp_n1, insured, rel60, capital=None):
+    stt = alloc_state(insured, rel60)
+    rows = []
+    def core(fp, w, tag):
+        c = fp.head(ALLOC_CORE_N)
+        for _, r in c.iterrows():
+            rows.append(dict(部位=f'核心：因子選股（{tag}）', 股票=r['股票'], 名稱=r.get('名稱', ''), 股價=r.get('股價'),
+                             權重=w / max(len(c), 1), 操作='每月換股'))
+    if stt == '空頭':
+        core(fp_cur, 0.5, '全市場')
+        rows.append(dict(部位='保險', 股票='現金', 名稱='（或短期美債）', 股價=None, 權重=0.5, 操作='SPY 站回 200 日線或 200 日線轉上再買回'))
+    elif stt == '科技領漲':
+        core(fp_n1, 0.6, '全市場・排除⚠️高風險')
+        rows.append(dict(部位='大盤 ETF', 股票=ALLOC_ETF_SYM, 名稱='Nasdaq-100 ETF', 股價=None, 權重=0.4, 操作='QQQ 轉弱（近60日輸SPY）就賣、改買因子股'))
+    else:
+        core(fp_cur, 1.0, '全市場')
+    out = pd.DataFrame(rows)
+    out['權重%'] = (out['權重'] * 100).round(1)
+    if capital and capital > 0:
+        out['金額$'] = (out['權重'] * capital).round(0)
+        px = pd.to_numeric(out['股價'], errors='coerce')
+        out['股數'] = np.where(px > 0, np.floor(out['金額$'] / px), np.nan)
+    return stt, out.drop(columns=['權重'])
+
+
 def alloc_plan(fp, dff, insured, capital=None, no_etf=False):
     """fp＝因子選股表；dff＝全部股票（含 最高飆股率%、股價）→ DataFrame；no_etf＝40% 改放穩健動能10、保險放現金"""
     k = 0.5 if insured else 1.0
@@ -6604,7 +6645,50 @@ def alloc_plan(fp, dff, insured, capital=None, no_etf=False):
     return out.drop(columns=['權重'])
 
 
-def factor_picks(df, n=FACTOR_N, regime='正常'):
+# 2026-12-08 因子選股排除三種「容易跌」的股票（排除後由下一名遞補）：
+#   ① 距 52 週高點 ≤5%（已漲到頂、追高）② 低 Beta <0.8（動能股裡走勢平淡、沒有後勁）③ 近 20 日最大單日漲幅 <3%（平淡）
+#   前20檔內的 20日超額差：① −1.78pp（6 段 5 段為負）② −1.64pp（6／6）③ −2.39pp（5／6）
+#   10 檔組合年化（現行 → 排除後）：2024-26 +29.2→+38.3%；2023上 +13.9→+23.0%；2008 −58.1→−53.4%；2009 +58.6→+86.7%；2011 +15.5→+16.7%
+#   回撤幾乎不變；下跌檔數比例也幾乎不變（約 45～50%，動能股的本質是少數大漲拉高平均），改善的是平均報酬
+#   ⚠️ 條件是從同樣 6 段資料挑出來的（樣本內）。2026-12-08 用 2017～2026 共 19 段舊資料做樣本外驗證：只有 10／19 段較好——
+#      2023 以後 7 段全部較好，但 2017～2022 的 12 段有 9 段較差（2018 下半 +36→+2%、2019/12～2020/6 +83→−10%）→ 只是近幾年的風格，改成預設不勾
+#   另測「持有 5 天跌 ≥8%／≥5% 就出場」：19 段只贏 7／6 段，平均報酬不變或變差，回撤只少 1～2pp → 不採用
+#   另用 2017～2021 找「因子股中容易跌的條件組合」再拿 2022～2026 驗證：找出 113 組，樣本外只有 42% 仍為負（等於隨機）
+FACTOR_WEAK_EXCL = False
+
+
+# 2026-12-08 ⚠️高風險因子股：回撤大「而且」平均報酬差的 5 種組合（2017～2026 共 19 段、因子前10 1.97 萬筆）
+#   樂透股(近20日單日漲≥10%)＋高Beta>1.5：20日內平均最大跌幅 −16.2%、平均報酬 −0.2%（因子股整體 −9.8%／+2.6%）
+#   高Beta＋中期弱勢(12-1月輸大盤≥20%) −15.1%／−0.7%；近20日強於大盤≥10%＋自由現金流為負 −14.9%／+0.8%
+#   自由現金流為負＋近3日向上跳空 −14.4%／+0.8%；高特有波動≥60%＋高Beta −14.9%／+1.2%
+#   組合回測（19 段）：權重減半 報酬 12／19 段較好、平均 +1.2pp、回撤平均少 0.6pp；不買（不遞補）13／19、+4.0pp、回撤少 1.1pp
+#   → 效果小且各段差很多（2025/11～2026/5 不買 +70→+33%），只標示＋🧺回測持續觀察，不自動套用
+def risky_mask_raw(get):
+    """get(欄位) → Series；回傳 bool Series"""
+    lot, hb, mw = get('max1d20') >= 10, get('beta60') > 1.5, get('rs12_1') <= -20
+    rs, fcf, gap, hv = get('relStrength20') >= 10, get('fcfYld') < 0, get('gapUp3') == 1, get('ivol60') >= 60
+    return ((lot & hb) | (hb & mw) | (rs & fcf) | (fcf & gap) | (hv & hb)).fillna(False)
+
+
+def factor_weak_mask(d):
+    """→ (Series bool：要排除, 說明)"""
+    h = pd.to_numeric(d.get('_hi52'), errors='coerce') if '_hi52' in d.columns else pd.Series(np.nan, index=d.index)
+    b = pd.to_numeric(d.get('_beta'), errors='coerce') if '_beta' in d.columns else pd.Series(np.nan, index=d.index)
+    m = pd.to_numeric(d.get('_max1d'), errors='coerce') if '_max1d' in d.columns else pd.Series(np.nan, index=d.index)
+    return (h >= -5).fillna(False) | (b < 0.8).fillna(False) | (m < 3).fillna(False)
+
+
+# 2026-12-08 選股範圍（19 段 2017～2026 回測，全期約年化／平均回撤／最差回撤）：
+#   全市場（現行）+23.8%／−12.3%／−31.1%
+#   全市場、排除⚠️高風險（由下一名遞補）+27.9%／−10.2%／−28.4%（報酬 12／19 段較好、回撤 14／19 段較小）
+#   只從 S&P500＋Nasdaq-100 選 +26.3%／−8.8%／−25.6%（報酬 9／19、回撤 16／19）⚠️用「目前」成分股回測，有存活者偏差，實際會差一些
+#   組合B 搭配：現行 +21.4%／−9.5%；新1 +23.2%／−8.6%；S&P＋NDX +22.4%／−8.1%（最差 −23.7%）
+#   只從 Nasdaq-100 選（2026-12-08）：前10 +23.5%／−9.3%／−27.8%；前5 +30.0%／−10.5%／−26.6%（12／19 段勝 QQQ）；2022 空頭最慘（2021/12～22/5 −47%，QQQ −45%）
+#     ⚠️ 舊回測檔只有約一半股票，每天只有 30～44 檔 NDX 成分股可選，而且用目前成分股（存活者偏差）
+FACTOR_UNIVS = ('全市場（現行）', '全市場・排除⚠️高風險', 'S&P500＋Nasdaq-100 內', 'Nasdaq-100 內（QQQ成分股）')
+
+
+def factor_picks(df, n=FACTOR_N, regime='正常', excl_weak=FACTOR_WEAK_EXCL, univ=FACTOR_UNIVS[0]):
     """2026-11-20 美股每月因子選股（台股 B方案那種追短線強勢在美股無效，改用中期動能＋財報品質）：
     分數＝「半年動能（6-1月勝大盤）」百分位 與「應計比率低（獲利來自現金）」百分位 的平均，取前 n 檔、等比、每月換一次。
     兩段樣本外驗證（規則先在 2017–19 找到、再拿 2022–26 驗證，沒改參數）：20檔 年化 29.6%／22.3%（同股票池等權 14.1%／11.2%），
@@ -6632,6 +6716,15 @@ def factor_picks(df, n=FACTOR_N, regime='正常'):
     d['⚠️飆股過熱'] = np.where(factor_overheat(df).reindex(d.index).fillna(False), '⚠️', '')   # 2026-11-21 只標記
     d['🚀修正期強勢'] = np.where(d['_rocket'].fillna(False).astype(bool), '🚀', '') if '_rocket' in d.columns else ''
     d['F分數'] = [fscore_tag(a, b) for a, b in zip(d.get('_fs', pd.Series(None, index=d.index)), d.get('_fsp', pd.Series(None, index=d.index)))]
+    _m = {'max1d20': '_max1d', 'beta60': '_beta', 'rs12_1': '_rs12', 'relStrength20': '_rs20', 'fcfYld': '_fcfy', 'gapUp3': '_gap3', 'ivol60': '_vol'}
+    _gt = lambda f: pd.to_numeric(d[_m[f]], errors='coerce') if _m[f] in d.columns else pd.Series(np.nan, index=d.index)
+    d['⚠️高風險'] = np.where(risky_mask_raw(_gt), '⚠️', '')   # 2026-12-08 只標示（可考慮權重減半）
+    if univ == FACTOR_UNIVS[1]:
+        d = d[d['⚠️高風險'] != '⚠️']
+    elif univ == FACTOR_UNIVS[2]:
+        d = d[d['股票'].astype(str).str.upper().isin(set(SP500_LIST) | set(NASDAQ100_LIST))]
+    elif univ == FACTOR_UNIVS[3]:
+        d = d[d['股票'].astype(str).str.upper().isin(set(NASDAQ100_LIST))]
     d.attrs['f_applied'] = False
     if FACTOR_F_MIN and regime == '正常' and '_fs' in d.columns:   # 2026-11-22 F≥6 門檻（急跌／V反彈時暫停）
         _fsv = pd.to_numeric(d['_fs'], errors='coerce')
@@ -6640,6 +6733,11 @@ def factor_picks(df, n=FACTOR_N, regime='正常'):
             d.attrs['f_applied'] = True
     if '_chase' in d.columns:   # 2026-11-20 排除追高擁擠組合（S2／W42／S7）
         d = d[~d['_chase'].fillna(False).astype(bool)]
+    d.attrs['weak_n'] = 0
+    if excl_weak:   # 2026-12-08 排除近高點／低Beta／平淡
+        _wm = factor_weak_mask(d)
+        d.attrs['weak_n'] = int(_wm.sum())
+        d = d[~_wm]
     d = d.sort_values('因子分數', ascending=False)
     if FACTOR_SEC_CAP and '_sec' in d.columns:   # 2026-11-22 同類股最多5檔（沒有類股資料的不限）
         _cnt, _keep = {}, []
@@ -6649,9 +6747,9 @@ def factor_picks(df, n=FACTOR_N, regime='正常'):
             _cnt[_sv] = _cnt.get(_sv, 0) + 1
             _keep.append(_i)
         d = d.loc[_keep]
-    _fa = d.attrs.get('f_applied', False)
+    _fa, _wn = d.attrs.get('f_applied', False), d.attrs.get('weak_n', 0)
     d = d.head(n)
-    d.attrs['f_applied'] = _fa
+    d.attrs['f_applied'], d.attrs['weak_n'] = _fa, _wn
     d['權重%'] = round(100 / max(len(d), 1), 1)
     d.insert(0, '排名', range(1, len(d) + 1))
     return d, n_ac
@@ -6813,6 +6911,9 @@ def summary_frame(results, extras_flags, K, live=None):
         rec['🎯高勝率'] = '🎯' + '／'.join(stable_win_hits(_rw)) if stable_win_hits(_rw) else ''   # 2026-11-09
         rec['S+W命中數'] = len(ms) + len(mw)   # 2026-11-09 ⭐精選5 用
         rec['_vol'] = _rw.get('ivol60') if isnum(_rw.get('ivol60')) else None
+        rec['_max1d'] = _rw.get('max1d20') if isnum(_rw.get('max1d20')) else None   # 2026-12-08 因子選股排除「平淡」
+        for _k, _f in (('_rs20', 'relStrength20'), ('_fcfy', 'fcfYld'), ('_gap3', 'gapUp3')):   # 2026-12-08 ⚠️高風險標示
+            rec[_k] = _rw.get(_f) if isnum(_rw.get(_f)) else None
         rec['_b60'] = _rw.get('benchmarkAbove60')
         rec['_beta'] = _rw.get('beta60') if isnum(_rw.get('beta60')) else None   # 2026-12-05 📏股價預估區間
         rec['_vix'] = _rw.get('vix') if isnum(_rw.get('vix')) else None
@@ -7323,7 +7424,7 @@ def lite_factor_frame(pool, K):
         g = lambda f: rw.get(f) if isnum(rw.get(f)) else None
         sec = ex.get('ind') or p.get('industry') or (_ind_load().get(p['stockId']) or ['', ''])[0] or ''
         recs.append({'類股': sec, '股票': p['stockId'], '名稱': (p.get('name') or '') + top30_tags(rw), '股價': ex.get('px'),
-                     '_rs6': g('rs6_1'), '_rs12': g('rs12_1'), '_accr': g('accr'), '_drop5': g('drop5'), '_bbpos': g('bbPos'), '_hi52': g('high52Dist'),
+                     '_rs6': g('rs6_1'), '_rs12': g('rs12_1'), '_accr': g('accr'), '_drop5': g('drop5'), '_bbpos': g('bbPos'), '_hi52': g('high52Dist'), '_max1d': g('max1d20'), '_rs20': g('relStrength20'), '_fcfy': g('fcfYld'), '_gap3': g('gapUp3'),
                      '_vol': g('ivol60'), '_beta': g('beta60'), '_vix': g('vix') if g('vix') is not None else vx,
                      '_fs': g('fscore'), '_fsp': g('fscorePrev'), '_chase': bool(matched_combos(rw, FACTOR_CHASE_COMBOS)),
                      '_sec': sec, '_p60': ex.get('p60'), '_cmf': g('cmf20'), '_pdi': g('plusDI'), '_v3': g('vol3Ratio'),
@@ -7974,7 +8075,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-07c 🧺操作模式回測（只買5檔／混合配置／保險）＋說明數字重算'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-08f 🧭依局勢自動配置（空頭／科技領漲／科技轉弱）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -8577,6 +8678,12 @@ def render_batch(st, ss, K):
             _bm = fetch_price(BENCHMARK_ID, ss.get('token', '').strip() or ss.get('api_key', '').strip(), 1250)
             ss['_mkt_regime'] = spy_regime([x['close'] for x in _bm], [x['date'] for x in _bm])
             ss['_spy_tv'] = spy_trend_vol([x['close'] for x in _bm])   # 2026-11-28 趨勢×波動
+            try:   # 2026-12-08 🧭 依局勢配置：QQQ 近 60 日相對 SPY
+                _qb = fetch_price('QQQ', ss.get('token', '').strip() or ss.get('api_key', '').strip(), 130)
+                _qc, _sc = [x['close'] for x in _qb], [x['close'] for x in _bm]
+                ss['_qqq_rel60'] = ((_qc[-1] / _qc[-61]) / (_sc[-1] / _sc[-61]) - 1) * 100 if len(_qc) > 61 and len(_sc) > 61 else None
+            except Exception:  # noqa
+                ss['_qqq_rel60'] = None
         except Exception as _e:  # noqa
             ss['_mkt_regime'] = ('正常', f'SPY 抓取失敗（{str(_e)[:60]}），視為正常')
         ss['_mkt_regime_day'] = _rk
@@ -8591,13 +8698,25 @@ def render_batch(st, ss, K):
     _dff = lite_factor_frame((ss.get('batch') or {}).get('pool') or [], K) if (ss.get('batch') or {}).get('full') else df
     if _dff is None or not len(_dff):
         _dff = df
-    _fp, _nac = factor_picks(_dff, regime=_reg)
+    _fp, _nac = factor_picks(_dff, regime=_reg, excl_weak=bool(ss.get('factor_weakx', FACTOR_WEAK_EXCL)),
+                             univ=ss.get('factor_univ', FACTOR_UNIVS[0]))
     if _fp is not None and len(_fp):
         with st.expander(f'📅 每月因子選股（半年動能＋應計比率低，前 {len(_fp)} 檔、等比、每月換一次）', expanded=True):
             st.markdown(f"**大盤狀態：{ {'正常': '🟢 正常', '急跌': '🔴 急跌', 'V反彈': '🟡 急跌後反彈期'}.get(_reg, _reg)}**（{_reginfo}）— "
                         + ('已套用 **F分數≥6** 門檻' if _fp.attrs.get('f_applied') else
                            ('急跌／V反彈期間 **暫停 F≥6 門檻**（崩盤後領漲的常是財報差的股票）' if _reg != '正常' else
                             '⚠️ 多數股票沒有 F 分數（沒勾「💎 財報品質」），**未套用 F≥6 門檻**')))
+            st.radio('選股範圍', FACTOR_UNIVS, key='factor_univ', horizontal=True,
+                     help='19 段回測（2017～2026）全期約年化／平均回撤／最差回撤：全市場 +23.8%／−12.3%／−31.1%；排除⚠️高風險 +27.9%／−10.2%／−28.4%；'
+                          'S&P500＋NDX 內 +26.3%／−8.8%／−25.6%；Nasdaq-100 內 前10 +23.5%／−9.3%／−27.8%（2022 空頭 −47%）。後兩者用目前成分股回測，有存活者偏差')
+            # 2026-12-08 排除容易跌的三種因子股
+            st.checkbox('🧹 排除「距52週高點≤5%」「低Beta<0.8」「近20日最大單日漲幅<3%」的股票（由下一名遞補；⚠️ 只在 2023 以後有效）', value=bool(ss.get('factor_weakx', FACTOR_WEAK_EXCL)),
+                        key='factor_weakx', help='⚠️ 預設不勾：2023 以後 7 段都變好（2024-26 年化 +29→+38%），但 2017～2022 的 12 段有 9 段變差，19 段只有 10 段較好，屬於近幾年的風格，不夠穩定。用 🧺 操作模式回測持續觀察')
+            if (_fp['⚠️高風險'] == '⚠️').any():
+                st.caption(f"⚠️高風險＝回撤大又報酬差的組合（樂透股＋高Beta、高Beta＋中期弱勢、強於大盤≥10%＋現金流為負、現金流為負＋跳空、高波動＋高Beta），"
+                           f"這次有 {(_fp['⚠️高風險'] == '⚠️').sum()} 檔。19 段回測：權重減半回撤平均只少 0.6pp、不買少 1.1pp，效果小，僅供參考（可考慮該檔權重減半）。")
+            if _fp.attrs.get('weak_n'):
+                st.caption(f"🧹 已排除 {_fp.attrs['weak_n']} 檔近高點／低Beta／平淡的股票。注意：因子股本來就約一半會跌（賺錢靠少數大漲股），排除後下跌比例差不多，改善的是平均報酬。")
             st.markdown(risk_lights_text(ss.get('_risk_lights')))
             _sl = semi_lead_text(ss.get('_risk_lights'))
             if _sl:
@@ -8614,7 +8733,7 @@ def render_batch(st, ss, K):
                        '排名是在這次分析的股票裡算：請用全美股A／B 這類大股票池，並勾「💎 財報品質＋P/E位階」。只有兩段樣本，實際預期年化約 18～25%。')
             if _nac < max(5, len(_dff) * 0.3):
                 st.warning(f'⚠️ 只有 {_nac}／{len(_dff)} 檔有應計比率（沒勾「💎 財報品質＋P/E位階」？），目前排名主要只看半年動能，回撤會比較深')
-            _fc = [c for c in ('排名', '🔻動能回檔', '🚀修正期強勢', '⚠️飆股過熱', '股票', '名稱', '類股', '股價', '因子分數', 'F分數', '半年動能(勝大盤pp)', '應計比率%', '權重%') if c in _fp.columns]
+            _fc = [c for c in ('排名', '🔻動能回檔', '🚀修正期強勢', '⚠️飆股過熱', '⚠️高風險', '股票', '名稱', '類股', '股價', '因子分數', 'F分數', '半年動能(勝大盤pp)', '應計比率%', '權重%') if c in _fp.columns]
             st.dataframe(_fp[_fc], hide_index=True, use_container_width=True)
             _dip = _fp[_fp['🔻動能回檔'] == '🔻']
             if len(_dip):
@@ -8668,23 +8787,41 @@ def render_batch(st, ss, K):
                            '2009 反彈期跌破下緣只有 1%、2008 崩跌 25%：大盤狀態影響遠大於個股。')
             # 2026-12-06 📊 本月配置建議（組合B＋保險）
             with st.container(border=True):
-                _noetf = st.radio('配置方式', ['用 QQQ（回測報酬較高）', '不用 ETF（全部個股）'], index=int(ss.get('alloc_noetf', 0)),
-                                  horizontal=True, key='alloc_mode') == '不用 ETF（全部個股）'
-                ss['alloc_noetf'] = int(_noetf)
-                st.markdown('**📊 本月配置建議**：50% 因子前10檔＋40% ' + ('穩健動能10檔（低波動＋因子分數）' if _noetf else 'QQQ')
-                            + '＋10% 飆股前5名（+30% 停利），大盤轉空才減半' + ('放現金' if _noetf else ''))
-                _ins, _ins_txt = alloc_insurance(ss.get('_spy_tv'))
-                st.markdown(_ins_txt.replace(f'放 {ALLOC_SAFE_SYM}', '放現金') if _noetf else _ins_txt)
-                _cap = st.number_input('總資金（美元，0＝只看比例）', min_value=0.0, value=float(ss.get('alloc_cap', 0.0)), step=1000.0, key='alloc_cap_in')
-                ss['alloc_cap'] = _cap
-                _ap = alloc_plan(_fp, _dff, _ins, _cap, no_etf=_noetf)
-                st.dataframe(_ap, hide_index=True, use_container_width=True)
-                st.caption('回測（2024/11～2026/10，10 個起點平均）：只買因子前10 年化 +29.2%（起點不同 +9～+60%）、平均最大回撤 −32.5%；這個配置 +25.7%（+18～+40%）、−24.4%。'
-                           '2008/09～2009/03 崩盤：因子前10 −58%、這個配置 −55%、加保險 −30%（回撤 −18%）；2009 反彈 +59%／+82%／+53%；2011 +16%／+29%／+24%。'
-                           '保險在主要期間只觸發 3% 的時間，代價約每年少 3%。注意：QQQ 和因子選股都偏科技股；飆股組合是用 2023～2026 資料找的，可能高估。'
-                           '飆股率是 F 組合的歷史「20 日漲 30% 以上」比例；飆股與核心重複時改選下一名。'
-                           '不用 ETF 版（50因子10＋40穩健10＋10飆股）：2024/11～2026/10 年化 +17.8%、回撤 −24.6%（大型 AI 股領漲時落後 QQQ 版約 8%）；'
-                           '2009 反彈 +64%、2011 +23%，都比只買因子10好；2008 加保險回撤 −18%。')
+                _amode = st.radio('配置方式', ['🧭 依局勢自動（建議）', '用 QQQ（固定組合B）', '不用 ETF（全部個股）'], key='alloc_mode2', horizontal=True)
+                _noetf = _amode == '不用 ETF（全部個股）'
+                if _amode.startswith('🧭'):
+                    _ins_a, _ = alloc_insurance(ss.get('_spy_tv'))
+                    _r60 = ss.get('_qqq_rel60')
+                    _fp_cur, _ = factor_picks(_dff, regime=_reg, excl_weak=False, univ=FACTOR_UNIVS[0])
+                    _fp_n1, _ = factor_picks(_dff, regime=_reg, excl_weak=False, univ=FACTOR_UNIVS[1])
+                    _cap_a = st.number_input('總資金（美元，0＝只看比例）', min_value=0.0, value=float(ss.get('alloc_cap', 0.0)), step=1000.0, key='alloc_cap_auto')
+                    ss['alloc_cap'] = _cap_a
+                    _stt, _apa = alloc_auto(_fp_cur, _fp_n1, _ins_a, _r60, _cap_a)
+                    _tv = ss.get('_spy_tv') or {}
+                    st.markdown({'空頭': '🔴 **空頭**：持股減半（50% 因子股＋50% 現金）',
+                                 '科技領漲': '💻 **科技領漲**：60% 因子股（排除⚠️高風險）＋40% QQQ',
+                                 '科技轉弱': '🟡 **科技轉弱**：100% 因子股（全市場），不買 QQQ'}[_stt]
+                                + f"　｜　SPY 距 200 日線 {_tv.get('d200', float('nan')):+.1f}%、200 日線斜率 {_tv.get('slope200', float('nan')):+.2f}%；"
+                                + (f"QQQ 近 60 日相對 SPY {_r60:+.1f}%" if isnum(_r60) else 'QQQ 資料抓取失敗（視為科技轉弱）'))
+                    st.dataframe(_apa, hide_index=True, use_container_width=True)
+                    st.caption('規則：SPY 在 200 日線下且 200 日線往下彎＝空頭；否則看 QQQ 近 60 日是否勝 SPY。'
+                               '回測（全期約年化／平均回撤／最差回撤）：2017～2026 共 19 段 +25.6%／−8.6%／−24.9%（只買因子前10 +23.8%／−12.3%／−31.1%；固定組合B +21.4%／−9.5%／−25.8%）；'
+                               '2021/12～2023/06 含 2022 空頭 +14.9%／−8.0%（固定組合B +3.7%／−11.8%）。狀態切法是看過資料後選的，屬樣本內，持續用新段落驗證。')
+                else:
+                    st.markdown('**📊 本月配置建議**：50% 因子前10檔＋40% ' + ('穩健動能10檔（低波動＋因子分數）' if _noetf else 'QQQ')
+                                + '＋10% 飆股前5名（+30% 停利），大盤轉空才減半' + ('放現金' if _noetf else ''))
+                    _ins, _ins_txt = alloc_insurance(ss.get('_spy_tv'))
+                    st.markdown(_ins_txt.replace(f'放 {ALLOC_SAFE_SYM}', '放現金') if _noetf else _ins_txt)
+                    _cap = st.number_input('總資金（美元，0＝只看比例）', min_value=0.0, value=float(ss.get('alloc_cap', 0.0)), step=1000.0, key='alloc_cap_in')
+                    ss['alloc_cap'] = _cap
+                    _ap = alloc_plan(_fp, _dff, _ins, _cap, no_etf=_noetf)
+                    st.dataframe(_ap, hide_index=True, use_container_width=True)
+                    st.caption('回測（2024/11～2026/10，10 個起點平均）：只買因子前10 年化 +29.2%（起點不同 +9～+60%）、平均最大回撤 −32.5%；這個配置 +25.7%（+18～+40%）、−24.4%。'
+                               '2008/09～2009/03 崩盤：因子前10 −58%、這個配置 −55%、加保險 −30%（回撤 −18%）；2009 反彈 +59%／+82%／+53%；2011 +16%／+29%／+24%。'
+                               '保險在主要期間只觸發 3% 的時間，代價約每年少 3%。注意：QQQ 和因子選股都偏科技股；飆股組合是用 2023～2026 資料找的，可能高估。'
+                               '飆股率是 F 組合的歷史「20 日漲 30% 以上」比例；飆股與核心重複時改選下一名。'
+                               '不用 ETF 版（50因子10＋40穩健10＋10飆股）：2024/11～2026/10 年化 +17.8%、回撤 −24.6%（大型 AI 股領漲時落後 QQQ 版約 8%）；'
+                               '2009 反彈 +64%、2011 +23%，都比只買因子10好；2008 加保險回撤 −18%。')
             if st.button(f'📥 這 {len(_fp)} 檔存成「因子選股20」清單（覆蓋）', key='factor_to_list'):
                 ss['lists']['因子選股20'] = [str(x) for x in _fp['股票']]
                 save_custom_lists(ss['lists'])
@@ -9138,6 +9275,13 @@ def _opm_prep(df, K):
     else:
         d['_tp30'] = np.where(d['mfu20'] >= 30, 30.0, d['ret20d'])
     d['_tp30sl15'] = d['xSt15Tp30'] if 'xSt15Tp30' in d.columns and d['xSt15Tp30'].notna().mean() > 0.5 else np.nan
+    _w = np.zeros(len(d), bool)   # 2026-12-08 近高點／低Beta／平淡
+    for c_, f_ in (('high52Dist', lambda v: v >= -5), ('beta60', lambda v: v < 0.8), ('max1d20', lambda v: v < 3)):
+        if c_ in d.columns:
+            _w |= f_(pd.to_numeric(d[c_], errors='coerce')).fillna(False).values
+    d['_weak'] = _w
+    _gt = lambda f: pd.to_numeric(d[f], errors='coerce') if f in d.columns else pd.Series(np.nan, index=d.index)
+    d['_risky'] = risky_mask_raw(_gt).values   # 2026-12-08
     return d
 
 
@@ -9153,8 +9297,10 @@ def _opm_cap(g, n, cap):
     return g.loc[out]
 
 
-def _opm_factor(g, n, cap, exclude=()):
+def _opm_factor(g, n, cap, exclude=(), weak=False):
     x = g[g['rs6_1'].notna() & ~g['_chase'] & ~g['stockId'].isin(list(exclude))]
+    if weak:
+        x = x[~x['_weak']]
     if x['fscore'].notna().mean() > 0.3:
         x = x[x['fscore'] >= 6]
     return _opm_cap(x.sort_values('_f', ascending=False), n, cap)
@@ -9185,8 +9331,18 @@ def _opm_period(g):
     m10c = _opm_moon(g, 5, f10['stockId'])
     c1 = [(0.5, mean(f10)), (0.4, mean(s10)), (0.1, mean(m10c, '_tp30'))]
     c1v = sum(w * (v if np.isfinite(v) else mean(f10)) for w, v in c1)
+    f10w = _opm_factor(g, 10, 5, weak=True)
+    _rk = f10['_risky'].values.astype(bool) if len(f10) else np.array([], bool)
+    _wt = np.where(_rk, 0.5, 1.0)
+    f10h = float((f10['ret20d'].values * _wt).sum() / _wt.sum()) if len(f10) else np.nan
+    f10x = float(f10.loc[~_rk, 'ret20d'].mean()) if (~_rk).any() else np.nan
+    _x = g[~g['_risky'].astype(bool)]
+    f10n = _opm_factor(_x, 10, 5)
+    f10b = _opm_factor(g[g['stockId'].astype(str).str.upper().isin(set(SP500_LIST) | set(NASDAQ100_LIST))], 10, 5)
+    _gq = g[g['stockId'].astype(str).str.upper().isin(set(NASDAQ100_LIST))]
+    f10q, f5q = _opm_factor(_gq, 10, 5), _opm_factor(_gq, 5, 5)
     out = {'全部股票等權（基準）': float(g['ret20d'].mean()) + OPM_COST,
-           '因子前20': mean(f20), '因子前10（現行）': mean(f10), '因子前5（同類≤5）': mean(f5),
+           '因子前20': mean(f20), '因子前10（不排除）': mean(f10), '因子前10（🧹排除近高點／低Beta／平淡）': mean(f10w), '因子前10（⚠️高風險權重減半）': f10h, '因子前10（⚠️高風險不買、不遞補）': f10x, '因子前10（全市場・排除⚠️高風險、遞補）': mean(f10n), '因子前10（S&P500＋NDX 內，目前成分股）': mean(f10b), '因子前10（Nasdaq-100 內）': mean(f10q), '因子前5（Nasdaq-100 內）': mean(f5q), '因子前5（同類≤5）': mean(f5),
            '因子前5（每類1檔）': mean(f5c1), '混合5（因子2＋穩健2＋飆股1）': float(np.mean(mix5)) if mix5 else np.nan,
            '穩健5（每類1檔）': mean(s5), '飆股前5（+30%停利）': mean(m5, '_tp30'),
            '50因子10＋40穩健10＋10飆股': c1v}
@@ -9223,7 +9379,7 @@ def op_modes_backtest(df, K, spy=None, starts=10):
             if on is None:   # 找最近一個之前的交易日
                 prev = [x for x in ins if x <= dd]
                 on = ins[max(prev)] if prev else False
-            for k in ('因子前5（每類1檔）', '混合5（因子2＋穩健2＋飆股1）', '因子前10（現行）', '50因子10＋40穩健10＋10飆股'):
+            for k in ('因子前5（每類1檔）', '混合5（因子2＋穩健2＋飆股1）', '因子前10（不排除）', '因子前10（🧹排除近高點／低Beta／平淡）', '50因子10＋40穩健10＋10飆股'):
                 v = per[dd][k]
                 per[dd][k + '＋保險'] = 0.5 * v + 0.5 * OPM_CASH if on else v
             per[dd]['_ins'] = on
@@ -9232,7 +9388,6 @@ def op_modes_backtest(df, K, spy=None, starts=10):
     res = {k: [] for k in modes}
     for o in range(0, OPM_STEP, step):
         sel = dates[o::OPM_STEP]
-        sel = [x for x in sel if dates.index(x) + OPM_STEP <= len(dates) + 5]
         if len(sel) < 2:
             continue
         yrs = len(sel) * OPM_STEP / 252
