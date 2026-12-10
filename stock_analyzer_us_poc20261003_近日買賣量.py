@@ -5331,7 +5331,7 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dat
     """單一股票：每 step 個交易日算一次選擇權訊號 → [dict]
     only_dates：{日期: 因子排名}（2026-12-03 因子前N名模式：只在這檔股票進入因子前N名的那幾天取樣）"""
     end = dt.date.today()
-    start = end - dt.timedelta(days=int(years * 365) + 5)
+    start = end - dt.timedelta(days=int(years * 365) - 10)   # 2026-12-10 留 10 天在方案歷史範圍內（以前 +5 天會超出 2 年 → Polygon 403）
     if only_dates:
         start = min(start, dt.date.fromisoformat(min(only_dates)) - dt.timedelta(days=5))
     adj = fetch_price(sid, fmp_token, start=start - dt.timedelta(days=10))
@@ -5347,98 +5347,104 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dat
     bars_cache, out, prev = {}, [], {}
     samp = [x for x in dates if x in only_dates] if only_dates else dates[::step]
     for d in samp:
-        S = (raw.get(d) or (None,))[0]
-        if not S:
-            _OPT_SKIP['無股價'] = _OPT_SKIP.get('無股價', 0) + 1
-            continue
-        d0 = dt.date.fromisoformat(d)
         try:
-            cons = pg_contracts(sid, d, (d0 + dt.timedelta(days=dte_target - 12)).isoformat(),
-                                (d0 + dt.timedelta(days=dte_target + 25)).isoformat(), S * 0.82, S * 1.12, pg_key)
-        except RuntimeError:
-            raise
-        except Exception:  # noqa
-            continue
-        if not cons:
-            _OPT_SKIP['無合約'] = _OPT_SKIP.get('無合約', 0) + 1
-            continue
-        # 2026-12-04：優先用「月選擇權」（每月第3個週五，流動性最好），沒有才用最接近30天的週選擇權
-        _ex_all = sorted({c['exp'] for c in cons}, key=lambda e: abs((dt.date.fromisoformat(e) - d0).days - dte_target))
-        _monthly = [e for e in _ex_all if dt.date.fromisoformat(e).weekday() == 4 and 15 <= dt.date.fromisoformat(e).day <= 21]
-        exp = (_monthly or _ex_all)[0]
-        T = (dt.date.fromisoformat(exp) - d0).days / 365
-        calls = [c for c in cons if c['exp'] == exp and c['typ'] == 'call']
-        puts = [c for c in cons if c['exp'] == exp and c['typ'] == 'put']
-        if not calls or not puts:
-            continue
+            S = (raw.get(d) or (None,))[0]
+            if not S:
+                _OPT_SKIP['無股價'] = _OPT_SKIP.get('無股價', 0) + 1
+                continue
+            d0 = dt.date.fromisoformat(d)
+            try:
+                cons = pg_contracts(sid, d, (d0 + dt.timedelta(days=dte_target - 12)).isoformat(),
+                                    (d0 + dt.timedelta(days=dte_target + 25)).isoformat(), S * 0.82, S * 1.12, pg_key)
+            except RuntimeError:
+                raise
+            except Exception:  # noqa
+                continue
+            if not cons:
+                _OPT_SKIP['無合約'] = _OPT_SKIP.get('無合約', 0) + 1
+                continue
+            # 2026-12-04：優先用「月選擇權」（每月第3個週五，流動性最好），沒有才用最接近30天的週選擇權
+            _ex_all = sorted({c['exp'] for c in cons}, key=lambda e: abs((dt.date.fromisoformat(e) - d0).days - dte_target))
+            _monthly = [e for e in _ex_all if dt.date.fromisoformat(e).weekday() == 4 and 15 <= dt.date.fromisoformat(e).day <= 21]
+            exp = (_monthly or _ex_all)[0]
+            T = (dt.date.fromisoformat(exp) - d0).days / 365
+            calls = [c for c in cons if c['exp'] == exp and c['typ'] == 'call']
+            puts = [c for c in cons if c['exp'] == exp and c['typ'] == 'put']
+            if not calls or not puts:
+                continue
 
-        def _px(c):
-            """這張合約在 d 當天的收盤與量；日K沒有就查單日開收盤"""
-            if c['t'] not in bars_cache:
-                try:
-                    bars_cache[c['t']] = pg_opt_bars(c['t'], d, exp, pg_key)
-                except RuntimeError:
-                    raise
-                except Exception:  # noqa
-                    bars_cache[c['t']] = {}
-            px_, vol_ = bars_cache[c['t']].get(d, (None, 0))
-            if px_ is None:
-                try:
-                    oc = pg_get(f"/v1/open-close/{c['t']}/{d}", {'adjusted': 'false'}, pg_key)
-                    if oc.get('close'):
-                        px_, vol_ = float(oc['close']), float(oc.get('volume') or 0)
-                        bars_cache[c['t']][d] = (px_, vol_)
-                        _OPT_SKIP['單日補抓成功'] = _OPT_SKIP.get('單日補抓成功', 0) + 1
-                except RuntimeError as ex:
-                    if 'Polygon 拒絕' in str(ex):
+            def _px(c):
+                """這張合約在 d 當天的收盤與量；日K沒有就查單日開收盤"""
+                if c['t'] not in bars_cache:
+                    try:
+                        bars_cache[c['t']] = pg_opt_bars(c['t'], d, exp, pg_key)
+                    except RuntimeError:
                         raise
-                except Exception:  # noqa
-                    pass
-            return px_, vol_, len(bars_cache[c['t']])
-        # 價平：依離現價遠近試前3個履約價，買權和賣權都有成交的那個優先（冷門履約價當天常沒成交）
-        cmap = {c['k']: c for c in calls}
-        pmap = {c['k']: c for c in puts}
-        ks = sorted(set(cmap) & set(pmap), key=lambda k: abs(k - S))[:3] or sorted(cmap, key=lambda k: abs(k - S))[:1]
-        pick = None
-        for k_ in ks:
-            rc = _px(cmap[k_]) if k_ in cmap else (None, 0, 0)
-            rp = _px(pmap[k_]) if k_ in pmap else (None, 0, 0)
-            if pick is None or (rc[0] and rp[0] and not (pick[1][0] and pick[2][0])):
-                pick = (k_, rc, rp)
-            if rc[0] and rp[0]:
-                break
-        k_atm, rc, rp = pick
-        if not (rc[0] and rp[0]) and len(ks) > 1:
-            _OPT_SKIP['價平換履約價仍缺'] = _OPT_SKIP.get('價平換履約價仍缺', 0) + 1
-        ro, k_otm = (None, 0, 0), None
-        for c in sorted(puts, key=lambda c: abs(c['k'] - 0.92 * S))[:3]:
-            ro, k_otm = _px(c), c['k']
-            if ro[0]:
-                break
-        rec = dict(evalDate=d, stockId=sid, S=S, dte=round(T * 365), exp=exp, K_atm=k_atm, K_otm=k_otm)
-        if only_dates:
-            rec['factorRank'] = only_dates.get(d)
-        for nm, kk, r_ in (('C', k_atm, rc), ('P', k_atm, rp), ('Potm', k_otm, ro)):
-            rec[f'nb{nm}'] = r_[2]
-            rec[f'px{nm}'], rec[f'vol{nm}'] = r_[0], r_[1]
-            rec[f'iv{nm}'] = bs_iv(r_[0], S, kk, T, 'call' if nm == 'C' else 'put') if r_[0] else None
-        if not rec['ivC'] and not rec['ivP']:
-            _OPT_SKIP['無權利金'] = _OPT_SKIP.get('無權利金', 0) + 1
-        if rec['ivC'] and rec['ivP']:
-            rec['cpiv'] = rec['ivC'] - rec['ivP']
-            rec['ivAtm'] = (rec['ivC'] + rec['ivP']) / 2
-        if rec['ivC'] and rec.get('ivPotm') and k_otm and abs(k_otm / S - 0.92) < 0.06:
-            rec['skew'] = rec['ivPotm'] - rec['ivC']
-        if rec['volC']:
-            rec['pcVolAtm'] = (rec['volP'] or 0) / rec['volC']
-        for k in ('cpiv', 'skew', 'ivAtm'):   # 跟上一次取樣比的變化
-            if rec.get(k) is not None and prev.get(k) is not None:
-                rec[f'd_{k}'] = rec[k] - prev[k]
-        prev = {k: rec.get(k) for k in ('cpiv', 'skew', 'ivAtm')}
-        i = idx[d]
-        for h in (5, 10, 20):
-            rec[f'ret{h}d'] = (closes[alld[i + h]] / closes[d] - 1) * 100 if i + h < len(alld) else None
-        out.append(rec)
+                    except Exception:  # noqa
+                        bars_cache[c['t']] = {}
+                px_, vol_ = bars_cache[c['t']].get(d, (None, 0))
+                if px_ is None:
+                    try:
+                        oc = pg_get(f"/v1/open-close/{c['t']}/{d}", {'adjusted': 'false'}, pg_key)
+                        if oc.get('close'):
+                            px_, vol_ = float(oc['close']), float(oc.get('volume') or 0)
+                            bars_cache[c['t']][d] = (px_, vol_)
+                            _OPT_SKIP['單日補抓成功'] = _OPT_SKIP.get('單日補抓成功', 0) + 1
+                    except RuntimeError as ex:
+                        if 'Polygon 拒絕' in str(ex):
+                            raise
+                    except Exception:  # noqa
+                        pass
+                return px_, vol_, len(bars_cache[c['t']])
+            # 價平：依離現價遠近試前3個履約價，買權和賣權都有成交的那個優先（冷門履約價當天常沒成交）
+            cmap = {c['k']: c for c in calls}
+            pmap = {c['k']: c for c in puts}
+            ks = sorted(set(cmap) & set(pmap), key=lambda k: abs(k - S))[:3] or sorted(cmap, key=lambda k: abs(k - S))[:1]
+            pick = None
+            for k_ in ks:
+                rc = _px(cmap[k_]) if k_ in cmap else (None, 0, 0)
+                rp = _px(pmap[k_]) if k_ in pmap else (None, 0, 0)
+                if pick is None or (rc[0] and rp[0] and not (pick[1][0] and pick[2][0])):
+                    pick = (k_, rc, rp)
+                if rc[0] and rp[0]:
+                    break
+            k_atm, rc, rp = pick
+            if not (rc[0] and rp[0]) and len(ks) > 1:
+                _OPT_SKIP['價平換履約價仍缺'] = _OPT_SKIP.get('價平換履約價仍缺', 0) + 1
+            ro, k_otm = (None, 0, 0), None
+            for c in sorted(puts, key=lambda c: abs(c['k'] - 0.92 * S))[:3]:
+                ro, k_otm = _px(c), c['k']
+                if ro[0]:
+                    break
+            rec = dict(evalDate=d, stockId=sid, S=S, dte=round(T * 365), exp=exp, K_atm=k_atm, K_otm=k_otm)
+            if only_dates:
+                rec['factorRank'] = only_dates.get(d)
+            for nm, kk, r_ in (('C', k_atm, rc), ('P', k_atm, rp), ('Potm', k_otm, ro)):
+                rec[f'nb{nm}'] = r_[2]
+                rec[f'px{nm}'], rec[f'vol{nm}'] = r_[0], r_[1]
+                rec[f'iv{nm}'] = bs_iv(r_[0], S, kk, T, 'call' if nm == 'C' else 'put') if r_[0] else None
+            if not rec['ivC'] and not rec['ivP']:
+                _OPT_SKIP['無權利金'] = _OPT_SKIP.get('無權利金', 0) + 1
+            if rec['ivC'] and rec['ivP']:
+                rec['cpiv'] = rec['ivC'] - rec['ivP']
+                rec['ivAtm'] = (rec['ivC'] + rec['ivP']) / 2
+            if rec['ivC'] and rec.get('ivPotm') and k_otm and abs(k_otm / S - 0.92) < 0.06:
+                rec['skew'] = rec['ivPotm'] - rec['ivC']
+            if rec['volC']:
+                rec['pcVolAtm'] = (rec['volP'] or 0) / rec['volC']
+            for k in ('cpiv', 'skew', 'ivAtm'):   # 跟上一次取樣比的變化
+                if rec.get(k) is not None and prev.get(k) is not None:
+                    rec[f'd_{k}'] = rec[k] - prev[k]
+            prev = {k: rec.get(k) for k in ('cpiv', 'skew', 'ivAtm')}
+            i = idx[d]
+            for h in (5, 10, 20):
+                rec[f'ret{h}d'] = (closes[alld[i + h]] / closes[d] - 1) * 100 if i + h < len(alld) else None
+            out.append(rec)
+        except RuntimeError as _ex:
+            if 'entitlement' in str(_ex).lower():   # 2026-12-10 這一天超過方案歷史範圍 → 跳過這天，不中斷整檔
+                _OPT_SKIP['超過方案歷史範圍'] = _OPT_SKIP.get('超過方案歷史範圍', 0) + 1
+                continue
+            raise
     return out
 
 
@@ -5906,6 +5912,8 @@ def render_options_bt(st, ss, K):
                 break
         if stop['fatal']:
             st.error('❌ ' + stop['fatal'] + '（已完成的部分有存進度，修正後勾「接續」再按開始）')
+        if _OPT_SKIP.get('超過方案歷史範圍'):
+            st.info(f"ℹ️ 有 {_OPT_SKIP['超過方案歷史範圍']} 個取樣日超過 Polygon 方案的歷史範圍，已自動略過（回測年數選小一點就不會出現）")
         if _OPT_SKIP.get('無合約'):
             st.warning(f"⚠️ 有 {_OPT_SKIP['無合約']} 個取樣日查不到選擇權合約（可能超過方案的歷史長度，或方案不含已到期合約）")
         if _OPT_SKIP.get('無權利金'):
@@ -8237,7 +8245,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-10b 📏股價預估區間依波動分組校準'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-10c 修正：成分股名單每次重跑都套用 FMP 版、選擇權回測超過方案歷史範圍的日子自動略過'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -8264,8 +8272,7 @@ def main():
     ss.setdefault('bt_df', None)
     ss.setdefault('ai', {})
     _tok_i = (ss.get('token') or '').strip()
-    if _tok_i and ss.get('_idx_tok') != _tok_i:   # 每個 Key 每次開 App 抓一次（12 小時快取）
-        ss['_idx_tok'] = _tok_i
+    if _tok_i:   # 2026-12-10b Streamlit 每次重跑都會把模組變數重設成內建清單 → 每次都要套用（12 小時快取，不會重抓）
         try:
             apply_index_lists(_cached_index_lists(_tok_i))
         except Exception as ex:  # noqa
