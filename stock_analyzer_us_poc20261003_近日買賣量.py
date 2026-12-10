@@ -6592,14 +6592,40 @@ def alloc_calm(tv, vix):
     return bool(tv and isnum(tv.get('d200')) and tv['d200'] >= ALLOC_CALM_D200 and isnum(vix) and vix < ALLOC_CALM_VIX)
 
 
-def alloc_auto(fp_cur, fp_n1, insured, rel60, capital=None, calm=False):
+# 2026-12-09 🧭 核心選股來源（資金少時省手續費）
+#   回測（舊資料 19 段串成十年、10 個起點平均；年化／平均回撤／最差回撤）：
+#     全市場前10 +24.3%／−25.6%／−31.4%；S&P＋NDX 前5 +33.7%／−22.9%／−28.9%；核心各半 +29.2%／−22.8%／−30.1%
+#   新版 9 段（2021/12～2026/10）平均年化：全市場前10 +18.8%（最差段 +0.8%）；S&P＋NDX 前5 +28.7%（最差段 −9.8%，2024/12 段、2026/06 段落後約 10 點）
+#   交易筆數：全市場前10 約 150 筆／年、前5 約 70 筆／年；「跌出前 8／10／15 才換」只少 11～23 筆但年化少 3～5 點 → 不採用
+#   ⚠️ S&P＋NDX 用的是「現在」的成分股回測，有存活者偏差，只選 5 檔時影響更大
+ALLOC_CORE_OPTS = ('全市場前10（預設）', 'S&P＋NDX 前5（資金少／省手續費）', '核心各半（S&P＋NDX 前5＋全市場前10）')
+
+
+def alloc_auto(fp_cur, fp_n1, insured, rel60, capital=None, calm=False, fp_sp=None, core_mode=ALLOC_CORE_OPTS[0]):
     stt = alloc_state(insured, rel60)
     rows = []
-    def core(fp, w, tag):
-        c = fp.head(ALLOC_CORE_N)
+    sp_ok = fp_sp is not None and len(fp_sp) > 0
+    mode = core_mode if sp_ok else ALLOC_CORE_OPTS[0]
+
+    def core1(fp, w, tag, n):
+        c = fp.head(n)
         for _, r in c.iterrows():
             rows.append(dict(部位=f'核心：因子選股（{tag}）', 股票=r['股票'], 名稱=r.get('名稱', ''), 股價=r.get('股價'),
                              權重=w / max(len(c), 1), 操作='每月換股'))
+
+    def core(fp_all, w, tag):
+        excl = '排除' in tag
+        spx = fp_sp
+        if excl and sp_ok and '⚠️高風險' in fp_sp.columns:
+            spx = fp_sp[fp_sp['⚠️高風險'] != '⚠️']
+        stag = 'S&P＋NDX' + ('・排除⚠️高風險' if excl else '')
+        if mode == ALLOC_CORE_OPTS[1]:
+            core1(spx, w, stag + ' 前5', 5)
+        elif mode == ALLOC_CORE_OPTS[2]:
+            core1(spx, w / 2, stag + ' 前5', 5)
+            core1(fp_all, w / 2, tag + ' 前10', ALLOC_CORE_N)
+        else:
+            core1(fp_all, w, tag, ALLOC_CORE_N)
     if stt == '空頭':
         core(fp_cur, 0.5, '全市場')
         rows.append(dict(部位='保險', 股票='現金', 名稱='（或短期美債）', 股價=None, 權重=0.5, 操作='SPY 站回 200 日線或 200 日線轉上再買回'))
@@ -6608,6 +6634,11 @@ def alloc_auto(fp_cur, fp_n1, insured, rel60, capital=None, calm=False):
         rows.append(dict(部位='大盤 ETF', 股票=ALLOC_ETF_SYM, 名稱='Nasdaq-100 ETF', 股價=None, 權重=0.4, 操作='QQQ 轉弱（近60日輸SPY）就賣、改買因子股'))
     else:   # 2026-12-08b 平靜過熱不再自動改核心（新版第1段 +1.2pp、第2段 −11.0pp，合計負）
         core(fp_cur, 1.0, '全市場')
+    if len(rows):   # 同一檔同時出現在兩個核心 → 合併權重
+        _d = pd.DataFrame(rows)
+        _d = _d.groupby('股票', sort=False).agg(部位=('部位', lambda x: '／'.join(dict.fromkeys(x))), 名稱=('名稱', 'first'),
+                                                 股價=('股價', 'first'), 權重=('權重', 'sum'), 操作=('操作', 'first')).reset_index()
+        rows = _d[['部位', '股票', '名稱', '股價', '權重', '操作']].to_dict('records')
     out = pd.DataFrame(rows)
     out['權重%'] = (out['權重'] * 100).round(1)
     if capital and capital > 0:
@@ -8143,7 +8174,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-09d 🎯回檔飆股標示（★強勢高波動回檔／★★再加恐慌）＋🧺回測'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-09e 🧭核心來源可選（S&P＋NDX 前5／各半，資金少省手續費）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -8868,7 +8899,19 @@ def render_batch(st, ss, K):
                     _vx = pd.to_numeric(_dff['_vix'], errors='coerce').dropna() if '_vix' in _dff.columns else pd.Series(dtype=float)
                     _vx = float(_vx.median()) if len(_vx) else None
                     _calm = alloc_calm(_tv, _vx)
-                    _stt, _apa = alloc_auto(_fp_cur, _fp_n1, _ins_a, _r60, _cap_a, calm=_calm)
+                    _cmode = st.radio('核心選股來源', ALLOC_CORE_OPTS, key='alloc_core_mode', horizontal=True,
+                                      help='資金少（約 3 萬美元以下）又用有最低手續費的券商（例如複委託每筆最低 $15）時，S&P＋NDX 前5 交易筆數約少一半'
+                                           '（每年約 70 筆對 150 筆）。回測報酬較高但最差段較差，且有成分股存活者偏差；用零佣金券商時手續費差異可忽略。')
+                    _fp_sp = None
+                    if _cmode != ALLOC_CORE_OPTS[0]:
+                        _fp_sp, _ = factor_picks(_dff, regime=_reg, excl_weak=False, univ=FACTOR_UNIVS[2])
+                        if _fp_sp is None or not len(_fp_sp):
+                            st.warning('這次分析的股票裡找不到 S&P500／Nasdaq-100 成分股，改用全市場前10')
+                    _stt, _apa = alloc_auto(_fp_cur, _fp_n1, _ins_a, _r60, _cap_a, calm=_calm, fp_sp=_fp_sp, core_mode=_cmode)
+                    if _cmode != ALLOC_CORE_OPTS[0]:
+                        st.caption('核心來源回測（十年 19 段，年化／最差回撤）：全市場前10 +24.3%／−31.4%；S&P＋NDX 前5 +33.7%／−28.9%；各半 +29.2%／−30.1%。'
+                                   '新版 9 段：前5 平均 +28.7%（全市場前10 +18.8%），但最差段 −9.8%（全市場前10 +0.8%）。'
+                                   '⚠️ 用現在的成分股回測，數字偏樂觀。「跌出前10才換」只少約 16 筆／年、年化少約 4.5 點，不建議。')
                     st.markdown({'空頭': '🔴 **空頭**：持股減半（50% 因子股＋50% 現金）',
                                  '科技領漲': '💻 **科技領漲**：60% 因子股（排除⚠️高風險）＋40% QQQ',
                                  '科技轉弱': '🟡 **科技轉弱**：100% 因子股（全市場），不買 QQQ'}[_stt]
