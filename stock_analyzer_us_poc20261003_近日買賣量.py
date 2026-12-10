@@ -5844,6 +5844,15 @@ def render_options_bt(st, ss, K):
         use_srv = st.checkbox(f"♻️ 接續伺服器上的進度（{meta.get('time')}，{meta.get('n_done', 0)} 檔、{meta.get('n_rec', 0):,} 筆；"
                               f"參數 {meta.get('years')} 年／每 {meta.get('step')} 日）", value=True, key='opt_use_srv')
     dl_box = st.empty()
+    if meta:   # 2026-12-10f 伺服器上已有進度 → 不用等跑完一段，隨時可下載（on_click='ignore' 不會中斷正在跑的回測）
+        try:
+            with open(OPT_CKPT_FILE, 'rb') as _fh:
+                _srv = _fh.read()
+            dl_box.download_button(f"💾 下載伺服器上的進度檔（{meta.get('n_done', 0)} 檔、{meta.get('n_rec', 0):,} 筆，{meta.get('time')}）", _srv,
+                                   file_name=f"選擇權訊號進度_{meta.get('n_done', 0)}檔_{dt.date.today()}.csv.gz", mime='application/gzip',
+                                   key='opt_ckdl_srv', on_click='ignore')
+        except Exception:  # noqa
+            pass
     if st.button('🧪 開始選擇權訊號回測', key='opt_run', disabled=not (pg_key and fmp)):
         # 先載入既有進度
         prev, done = [], set()
@@ -8267,7 +8276,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-10e 選擇權回測：每 2 秒顯示即時進度、取消免費 Basic 選項'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-10f 選擇權回測：伺服器進度隨時可下載、每 2 秒即時進度'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
