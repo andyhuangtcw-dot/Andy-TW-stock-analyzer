@@ -126,15 +126,43 @@ def implied_vol(price, S, K, T, r, cp):
 class Smile:
     expiry: date
     T: float                 # 年
-    coef: np.ndarray         # IV = poly(k), k = ln(K/S)
+    coef: np.ndarray         # 總變異數 w(k) = IV²·T = poly(k), k = ln(K/S)
     k_min: float
     k_max: float
     n_points: int
-    atm_iv: float
+    atm_iv: float = 0.0
+
+    def __post_init__(self):
+        d = np.polyder(self.coef)
+        # 翼端外插：在端點保持 w、w′、w″ 連續（二階連續 → 密度不跳動），
+        # 曲率再以指數衰減，最終斜率不超過 1（Lee 上限 2，取保守值）
+        self.sL = float(np.clip(np.polyval(d, self.k_min), -1.0, 0.0))
+        self.sR = float(np.clip(np.polyval(d, self.k_max), 0.0, 1.0))
+        self.wL = float(np.polyval(self.coef, self.k_min))
+        self.wR = float(np.polyval(self.coef, self.k_max))
+        c2 = float(np.polyval(np.polyder(d), 0.0)) if len(self.coef) >= 3 else 0.0   # w″
+        self.c2 = max(c2, 0.0)
+
+        def _L(s):
+            return 0.0 if self.c2 <= 0 else min(max(1.0 - abs(s), 0.0) / self.c2, 0.5)
+        self.LL, self.LR = _L(self.sL), _L(self.sR)
+
+    def _tail(self, x, L):
+        if L <= 0:
+            return 0.0 * x
+        return self.c2 * L * L * (np.exp(-x / L) - 1 + x / L)
+
+    def w(self, k):
+        k = np.asarray(k, float)
+        w = np.polyval(self.coef, np.clip(k, self.k_min, self.k_max))
+        xl = np.maximum(self.k_min - k, 0)
+        xr = np.maximum(k - self.k_max, 0)
+        w = np.where(k < self.k_min, self.wL + self.sL * (k - self.k_min) + self._tail(xl, self.LL), w)
+        w = np.where(k > self.k_max, self.wR + self.sR * (k - self.k_max) + self._tail(xr, self.LR), w)
+        return np.maximum(w, (0.01**2) * self.T)
 
     def iv(self, k):
-        k = np.clip(np.asarray(k, float), self.k_min, self.k_max)   # 外插用端點平坦
-        return np.clip(np.polyval(self.coef, k), 0.01, 5.0)
+        return np.clip(np.sqrt(self.w(k) / self.T), 0.01, 5.0)
 
 
 def chain_to_df(chain: list[dict], S: float, r: float, today: date,
@@ -193,10 +221,20 @@ def fit_smiles(df: pd.DataFrame, S: float, min_points: int = 6) -> list[Smile]:
         g = g[g["k"].abs() <= band]
         if len(g) < min_points:
             continue
-        w = 1.0 / (0.02 + g["k"].abs())          # ATM 附近權重較高
+        k, tv = g["k"].to_numpy(), (g["iv"] ** 2 * T).to_numpy()
+        wt = 1.0 / (1.0 + (k / (atm_guess * math.sqrt(T))) ** 2)   # ATM 權重較高，但翼端仍有份量
         deg = 2 if len(g) >= 8 else 1
-        coef = np.polyfit(g["k"], g["iv"], deg, w=w)
-        sm = Smile(exp, T, coef, g["k"].min(), g["k"].max(), len(g), 0.0)
+        coef = np.polyfit(k, tv, deg, w=wt)
+        # 去除離群點（殘差 > 3×MAD）後重擬合
+        res = tv - np.polyval(coef, k)
+        mad = np.median(np.abs(res - np.median(res))) + 1e-12
+        keep = np.abs(res) <= 3 * 1.4826 * mad
+        if keep.sum() >= min_points and keep.sum() < len(k):
+            k, tv, wt = k[keep], tv[keep], wt[keep]
+            coef = np.polyfit(k, tv, deg, w=wt)
+        if deg == 2 and coef[0] < 0:               # 凹形 smile 不合理 → 退回線性
+            coef = np.polyfit(k, tv, 1, w=wt)
+        sm = Smile(exp, T, coef, float(k.min()), float(k.max()), len(k))
         sm.atm_iv = float(sm.iv(0.0))
         smiles.append(sm)
     return sorted(smiles, key=lambda s: s.T)
@@ -243,10 +281,15 @@ def risk_neutral_dist(smiles, S, T, r, n=1200) -> Distribution:
     K = S * np.exp(np.linspace(-span, span, n))
     iv = iv_at(smiles, np.log(K / S), T)
     C = bs_call(S, K, T, r, iv)
-    dC = np.gradient(C, K)
-    sf = np.clip(-math.exp(r * T) * dC, 0, 1)
-    sf = np.minimum.accumulate(sf)                       # 強制單調
-    pdf = np.clip(-np.gradient(sf, K), 0, None)
+    pdf = math.exp(r * T) * np.gradient(np.gradient(C, K), K)   # Breeden–Litzenberger
+    pdf = np.clip(pdf, 0, None)
+    # 尾端質量：grid 左側以下的機率 = 1 + e^{rT}·dC/dK(K0)
+    tail_lo = float(np.clip(1 + math.exp(r * T) * (C[1] - C[0]) / (K[1] - K[0]), 0, 1))
+    mass = np.concatenate([[0], np.cumsum(0.5 * (pdf[1:] + pdf[:-1]) * np.diff(K))])
+    body = mass[-1] if mass[-1] > 0 else 1.0
+    cdf = tail_lo + (1 - tail_lo) * mass / body if tail_lo < 1 else mass / body
+    pdf = pdf * (1 - tail_lo) / body
+    sf = np.clip(1 - cdf, 0, 1)
     return Distribution(S, T, r, K, sf, pdf)
 
 
@@ -264,7 +307,7 @@ def touch_prob(S, H, T, r, sigma) -> float:
     return float(min(max(p, 0.0), 1.0))
 
 
-def analyze(chain, S, targets, days, r=0.04, today=None, max_spread=0.5, min_oi=0):
+def analyze(chain, S, targets, days, r=0.04, today=None, max_spread=0.5, min_oi=0, min_dte=3):
     today = today or date.today()
     df = chain_to_df(chain, S, r, today, max_spread, min_oi)
     if df.empty:
@@ -274,6 +317,10 @@ def analyze(chain, S, targets, days, r=0.04, today=None, max_spread=0.5, min_oi=
         raise ValueError("過濾後沒有可用合約。篩選統計：" +
                          "、".join(f"{k} {v}" for k, v in st_.items()) +
                          "。若多為「無IV也無價格」，代表方案不含 IV/報價或非交易時段資料為空。")
+    # 排除即將到期合約（剩 1~2 天的 IV 年化後雜訊極大）；若目標期間本身很短則保留
+    dte = (df["T"] * 365).round()
+    if min_dte > 0 and (dte >= min_dte).any() and days >= min_dte:
+        df = df[dte >= min_dte]
     smiles = fit_smiles(df, S)
     if not smiles:
         raise ValueError("沒有任何到期日有足夠合約可擬合 smile")
@@ -332,11 +379,12 @@ def render_options_probability():
         days = max((d - date.today()).days, 1)
 
     with st.expander("進階設定"):
-        a1, a2, a3, a4 = st.columns(4)
+        a1, a2, a3, a4, a5 = st.columns(5)
         r = a1.number_input("無風險利率", 0.0, 0.2, 0.04, 0.005, format="%.3f")
         max_spread = a2.number_input("最大買賣價差比", 0.05, 2.0, 0.5, 0.05)
         min_oi = a3.number_input("最低未平倉量", 0, 100000, 10)
         spot_override = a4.number_input("自訂現價（0=自動）", 0.0, 1e6, 0.0)
+        min_dte = a5.number_input("排除剩餘天數 <", 0, 30, 3)
 
     if not st.button("計算", type="primary"):
         return
@@ -366,7 +414,7 @@ def render_options_probability():
         targets = [round(S * m, 2) for m in (0.85, 0.9, 0.95, 1.05, 1.1, 1.15)]
 
     try:
-        res = analyze(chain, S, targets, days, r, today, max_spread, min_oi)
+        res = analyze(chain, S, targets, days, r, today, max_spread, min_oi, min_dte)
     except ValueError as e:
         st.error(str(e))
         return
