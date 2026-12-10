@@ -5203,6 +5203,7 @@ def spy_trend_vol_text(x):
 PG_BASES = ('https://api.polygon.io', 'https://api.massive.com')   # Polygon 已改名 Massive；舊網址連不上時改用新網址
 OPT_R = 0.04
 _PG_RATE = {'per_min': 0, 'lock': threading.Lock(), 'next': 0.0}   # per_min=0 表示不限速（付費方案）
+_PG_STAT = {'calls': 0, 'w429': 0, 't0': 0.0, 'cur': {}}   # 2026-12-10e 即時進度：呼叫次數、429 等待、每檔進行到第幾個取樣日
 
 
 def _pg_throttle():
@@ -5225,6 +5226,7 @@ def pg_get(path, params, key, tries=6):
         for base in PG_BASES:
             url = path.replace(PG_BASES[0], base) if path.startswith('http') else base + path
             _pg_throttle()
+            _PG_STAT['calls'] += 1
             try:
                 r = requests.get(url, params=params, timeout=(10, 40))
             except Exception as ex:  # noqa  連線問題 → 換另一個網址
@@ -5238,7 +5240,8 @@ def pg_get(path, params, key, tries=6):
             if r.status_code == 429:
                 n429 += 1
                 _OPT_SKIP['被限速等待(429)'] = _OPT_SKIP.get('被限速等待(429)', 0) + 1
-                last = RuntimeError(f'Polygon 超過每分鐘次數上限（429）：{msg}。免費 Basic 方案每分鐘只能 5 次，請在上方「方案」選「免費 Basic」')
+                _PG_STAT['w429'] += 1
+                last = RuntimeError(f'Polygon 超過每分鐘次數上限（429）：{msg}。可能是免費 Basic 方案（每分鐘只能 5 次），請改用付費方案的 Key')
                 time.sleep(15 * min(n429, 4))
                 break
             if r.status_code in (401, 403):
@@ -5346,7 +5349,8 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dat
     alld = [r['date'] for r in adj]
     bars_cache, out, prev = {}, [], {}
     samp = [x for x in dates if x in only_dates] if only_dates else dates[::step]
-    for d in samp:
+    for _j, d in enumerate(samp):
+        _PG_STAT['cur'][sid] = f'{_j + 1}/{len(samp)}'
         try:
             S = (raw.get(d) or (None,))[0]
             if not S:
@@ -5444,7 +5448,9 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dat
             if 'entitlement' in str(_ex).lower():   # 2026-12-10 這一天超過方案歷史範圍 → 跳過這天，不中斷整檔
                 _OPT_SKIP['超過方案歷史範圍'] = _OPT_SKIP.get('超過方案歷史範圍', 0) + 1
                 continue
+            _PG_STAT['cur'].pop(sid, None)
             raise
+    _PG_STAT['cur'].pop(sid, None)
     return out
 
 
@@ -5783,7 +5789,7 @@ def opt_analyze(df, min_n=15):
 def render_options_bt(st, ss, K):
     st.markdown('#### 🧪 選擇權訊號回測（Polygon.io／Massive）')
     st.caption('用歷史選擇權權利金反推隱含波動率，測「買賣權IV差」「偏斜」「價平IV」與它們的變化，能不能預測股價之後 5／10／20 天的表現。'
-               '需要側欄填 Polygon API Key；方案歷史長度：Basic／Starter 2年、Developer 4年、Advanced 全部。Basic 免費方案每分鐘只能 5 次，實際要付費方案。')
+               '需要側欄填 Polygon（Massive）付費方案 API Key；方案歷史長度：Starter 2年、Developer 4年、Advanced 全部。')
     pg_key = (ss.get('polygon_key') or '').strip()
     fmp = (ss.get('token') or '').strip()
     c1, c2, c3, c4 = st.columns(4)
@@ -5791,9 +5797,7 @@ def render_options_bt(st, ss, K):
     years = c2.selectbox('回測年數', [1, 2, 3, 4], index=1, key='opt_years', help='不能超過你方案的歷史長度')
     step = c3.selectbox('每幾個交易日取樣一次', [5, 10, 20], index=0, key='opt_step')
     workers = c4.number_input('平行數', 1, 16, 6, 1, key='opt_workers')
-    plan = st.radio('Polygon 方案', ['免費 Basic（每分鐘 5 次）', '付費 Starter 以上（不限次數）'], horizontal=True, key='opt_plan',
-                    help='免費方案程式會自動限速成每 12 秒 1 次，跑得很慢；付費方案不限速')
-    _PG_RATE['per_min'] = 5 if plan.startswith('免費') else 0
+    _PG_RATE['per_min'] = 0   # 2026-12-10d 取消免費 Basic 選項：只支援付費方案（不限次數）
     only_plan = None
     if src.startswith('因子選股'):
         st.caption('上傳「🔬 歷史回測」下載的美股回測檔（可多選，例如第1～4段），程式用「半年動能＋低應計」算每個換股日的因子排名，'
@@ -5884,30 +5888,48 @@ def render_options_bt(st, ss, K):
                 return s, [], str(ex)[:120]
             except Exception as ex:  # noqa
                 return s, [], str(ex)[:120]
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
         n_ok = 0
-        for b0 in range(0, len(todo), int(seg_n)):
-            batch = todo[b0:b0 + int(seg_n)]
+        _PG_STAT.update(calls=0, w429=0, t0=time.time(), cur={})
+        hb = st.empty()   # 2026-12-10e 每 2 秒更新：Polygon 呼叫次數／速度、429 等待、每檔進行到第幾個取樣日
+        seg_eff = max(int(seg_n), int(workers))   # 每段檔數小於平行數時，平行數用不到 → 至少一段放平行數那麼多檔
+        if seg_eff > int(seg_n):
+            st.caption(f'每段檔數 {int(seg_n)} 小於平行數 {int(workers)}，這次改成每段 {seg_eff} 檔，平行才有作用')
+
+        def _hb():
+            el = max(time.time() - _PG_STAT['t0'], 1)
+            cur = '、'.join(f'{k} {v}' for k, v in list(_PG_STAT['cur'].items())[:8])
+            hb.caption(f"⏱️ {el / 60:.1f} 分｜Polygon 已呼叫 {_PG_STAT['calls']:,} 次（每分鐘 {_PG_STAT['calls'] / el * 60:.0f} 次）"
+                       + (f"｜⚠️ 被限速等待 {_PG_STAT['w429']} 次（每分鐘次數不夠，可能是免費 Key）" if _PG_STAT['w429'] else '')
+                       + (f"｜進行中（取樣日）：{cur}" if cur else ''))
+        for b0 in range(0, len(todo), seg_eff):
+            batch = todo[b0:b0 + seg_eff]
             with ThreadPoolExecutor(max_workers=int(workers)) as ex_:
-                futs = [ex_.submit(job, s) for s in batch]
-                for f in as_completed(futs):
-                    s_, r, e = f.result()
-                    recs += r
-                    n_ok += 1
-                    if e:
-                        errs.append(f'{s_}：{e}')
-                    elif not stop['fatal']:
-                        done.add(s_)
-                    prog.progress(n_ok / max(1, len(todo)), text=f'🧪 已處理 {n_ok}/{len(todo)} 檔（最新：{s_}，{len(r)} 筆）　這次共取得 {len(recs):,} 筆')
-                    _sk = '、'.join(f"{k} {v} {'次' if '429' in k else '天'}" for k, v in _OPT_SKIP.items())
-                    live.caption(f"狀態：{_sk or '正常'}　｜　失敗 {len(errs)} 檔" + (f"（最新：{errs[-1]}）" if errs else '')
-                                 + ('　｜　⛔ ' + stop['fatal'] if stop['fatal'] else ''))
+                pend = {ex_.submit(job, s) for s in batch}
+                _done_f = []
+                while pend:
+                    fin, pend = wait(pend, timeout=2, return_when=FIRST_COMPLETED)
+                    _hb()
+                    _done_f = list(fin)
+                    for f in _done_f:
+                        s_, r, e = f.result()
+                        recs += r
+                        n_ok += 1
+                        if e:
+                            errs.append(f'{s_}：{e}')
+                        elif not stop['fatal']:
+                            done.add(s_)
+                        prog.progress(n_ok / max(1, len(todo)), text=f'🧪 已處理 {n_ok}/{len(todo)} 檔（最新：{s_}，{len(r)} 筆）　這次共取得 {len(recs):,} 筆')
+                        _sk = '、'.join(f"{k} {v} {'次' if '429' in k else '天'}" for k, v in _OPT_SKIP.items())
+                        live.caption(f"狀態：{_sk or '正常'}　｜　失敗 {len(errs)} 檔" + (f"（最新：{errs[-1]}）" if errs else '')
+                                     + ('　｜　⛔ ' + stop['fatal'] if stop['fatal'] else ''))
             # 每段結束：存伺服器＋更新下載按鈕
             allf = pd.concat([old, pd.DataFrame(recs)], ignore_index=True) if recs else old
             data = opt_ckpt_save(allf, done, dict(years=years, step=int(step), univ=len(univ)))
             dl_box.download_button(f'💾 下載進度檔（{len(done)}/{len(univ)} 檔、{len(allf):,} 筆，{len(data) / 1e6:.1f} MB）', data,
                                    file_name=f'選擇權訊號進度_{len(done)}of{len(univ)}_{dt.date.today()}.csv.gz', mime='application/gzip',
                                    key=f'opt_ckdl_{b0}', on_click='ignore')
+            _hb()
             if stop['fatal']:
                 break
         if stop['fatal']:
@@ -8245,7 +8267,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-10c 修正：成分股名單每次重跑都套用 FMP 版、選擇權回測超過方案歷史範圍的日子自動略過'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-10e 選擇權回測：每 2 秒顯示即時進度、取消免費 Basic 選項'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
