@@ -5468,7 +5468,7 @@ def opt_ckpt_save(df, done, params):
         with open(OPT_CKPT_FILE, 'wb') as fh:
             fh.write(data)
         with open(OPT_CKPT_FILE + '.meta', 'w', encoding='utf-8') as fh:
-            json.dump(dict(params, time=dt.datetime.now().strftime('%m/%d %H:%M'), done=sorted(done), n_done=len(done), n_rec=len(df)), fh)
+            json.dump(dict(params, time=(dt.datetime.utcnow() + dt.timedelta(hours=8)).strftime('%m/%d %H:%M') + ' 台北', done=sorted(done), n_done=len(done), n_rec=len(df)), fh)
     except Exception:  # noqa
         pass
     return data
@@ -5954,6 +5954,15 @@ def render_options_bt(st, ss, K):
                         elif not stop['fatal']:
                             done.add(s_)
                         prog.progress(n_ok / max(1, len(todo)), text=f'🧪 已處理 {n_ok}/{len(todo)} 檔（最新：{s_}，{len(r)} 筆）　這次共取得 {len(recs):,} 筆')
+                        # 2026-12-11b 每完成 1 檔就存進度（原本要等整段跑完，段內最慢的那檔沒完成前進度都不會更新）
+                        if not e:
+                            try:
+                                _allf = pd.concat([old, pd.DataFrame(recs)], ignore_index=True) if recs else old
+                                _data = opt_ckpt_save(_allf, done, dict(years=years, step=int(step), univ=len(univ)))
+                                dl_button_js(dl_box, _data, f'選擇權訊號進度_{len(done)}of{len(univ)}_{dt.date.today()}.csv.gz',
+                                             f'💾 下載進度檔（{len(done)}/{len(univ)} 檔、{len(_allf):,} 筆，{(dt.datetime.utcnow() + dt.timedelta(hours=8)):%H:%M} 存）')
+                            except Exception:  # noqa
+                                pass
                         _sk = '、'.join(f"{k} {v} {'次' if '429' in k else '天'}" for k, v in _OPT_SKIP.items())
                         live.caption(f"狀態：{_sk or '正常'}　｜　失敗 {len(errs)} 檔" + (f"（最新：{errs[-1]}）" if errs else '')
                                      + ('　｜　⛔ ' + stop['fatal'] if stop['fatal'] else ''))
@@ -8300,7 +8309,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-11 選擇權回測：進度檔改用瀏覽器直接存檔的下載按鈕'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-11b 選擇權回測：每完成 1 檔就存進度（不用等整段）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
