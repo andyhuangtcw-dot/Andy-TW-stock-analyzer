@@ -5474,6 +5474,15 @@ def opt_ckpt_save(df, done, params):
     return data
 
 
+def dl_link_html(data, fname, label):
+    """2026-12-10g 備用下載連結：檔案直接嵌在頁面裡（base64），不經過 Streamlit 伺服器的暫存檔，
+    回測正在跑、或按鈕下載失敗（檔案已失效）時一樣能下載"""
+    import base64 as _b64
+    b = _b64.b64encode(data).decode()
+    return (f'<a download="{fname}" href="data:application/octet-stream;base64,{b}" '
+            f'style="display:inline-block;padding:6px 14px;border:1px solid #ccc;border-radius:8px;text-decoration:none">{label}</a>')
+
+
 def opt_ckpt_meta():
     try:
         if os.path.exists(OPT_CKPT_FILE):
@@ -5848,9 +5857,9 @@ def render_options_bt(st, ss, K):
         try:
             with open(OPT_CKPT_FILE, 'rb') as _fh:
                 _srv = _fh.read()
-            dl_box.download_button(f"💾 下載伺服器上的進度檔（{meta.get('n_done', 0)} 檔、{meta.get('n_rec', 0):,} 筆，{meta.get('time')}）", _srv,
-                                   file_name=f"選擇權訊號進度_{meta.get('n_done', 0)}檔_{dt.date.today()}.csv.gz", mime='application/gzip',
-                                   key='opt_ckdl_srv', on_click='ignore')
+            dl_box.markdown(dl_link_html(_srv, f"選擇權訊號進度_{meta.get('n_done', 0)}檔_{dt.date.today()}.csv.gz",
+                                         f"💾 下載伺服器上的進度檔（{meta.get('n_done', 0)} 檔、{meta.get('n_rec', 0):,} 筆，{meta.get('time')}）"),
+                            unsafe_allow_html=True)
         except Exception:  # noqa
             pass
     if st.button('🧪 開始選擇權訊號回測', key='opt_run', disabled=not (pg_key and fmp)):
@@ -5935,9 +5944,9 @@ def render_options_bt(st, ss, K):
             # 每段結束：存伺服器＋更新下載按鈕
             allf = pd.concat([old, pd.DataFrame(recs)], ignore_index=True) if recs else old
             data = opt_ckpt_save(allf, done, dict(years=years, step=int(step), univ=len(univ)))
-            dl_box.download_button(f'💾 下載進度檔（{len(done)}/{len(univ)} 檔、{len(allf):,} 筆，{len(data) / 1e6:.1f} MB）', data,
-                                   file_name=f'選擇權訊號進度_{len(done)}of{len(univ)}_{dt.date.today()}.csv.gz', mime='application/gzip',
-                                   key=f'opt_ckdl_{b0}', on_click='ignore')
+            dl_box.markdown(dl_link_html(data, f'選擇權訊號進度_{len(done)}of{len(univ)}_{dt.date.today()}.csv.gz',
+                                         f'💾 下載進度檔（{len(done)}/{len(univ)} 檔、{len(allf):,} 筆，{len(data) / 1e6:.1f} MB）'),
+                            unsafe_allow_html=True)
             _hb()
             if stop['fatal']:
                 break
@@ -8276,7 +8285,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-10f 選擇權回測：伺服器進度隨時可下載、每 2 秒即時進度'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-10g 選擇權回測：進度檔改用頁面內嵌下載連結（跑的時候也能下載）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
