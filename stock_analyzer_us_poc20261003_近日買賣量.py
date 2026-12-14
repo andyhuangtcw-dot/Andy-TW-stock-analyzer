@@ -3732,6 +3732,31 @@ def matched_combos(row, combos):
     return [idx for idx, combo in enumerate(combos) if all(c in fs for c in combo)]
 
 
+SHORT_COMBOS = [   # 2026-12-14 ⚡短線組合（持有1～3天）：2017～2026 美股每日回測 113萬筆、83個條件窮舉1～3條件組合（約7.9萬組），
+    # 2017～2021 挑選 → 2022～2026 驗證，兩段都高、出現≥300天、10年中≥8年勝過當年平均（基準勝率約51～54%）。共同點：強勢／基本面好的股票短線拉回
+    ('⚡U1', ['布林通道低檔(≤20%)', '相對強弱為正(強於大盤)', '爆量(≥2倍均量)'], 3, '3日勝率 61.8%→61.3%（前段→後段），平均 +1.0%'),
+    ('⚡U2', ['布林通道低檔(≤20%)', '相對強弱為正(強於大盤)', '量能斜率轉強(近5日均量>近10日均量20%以上)'], 3, '3日勝率 61.2%→62.3%，平均 +1.2%'),
+    ('⚡U3', ['毛利率年增≥2pp(最新季)', '漲時量≥跌時量1.5倍(近20日)', '近5日跌幅≥8%(短線超跌)'], 2, '2日勝率 61.4%→57.5%（10年都勝過當年平均），平均 +0.8%'),
+    ('⚡U4', ['相對強弱為正(強於大盤)', 'P/E<15倍', '近5日跌幅≥8%(短線超跌)'], 2, '2日勝率 62.9%→57.3%，平均 +0.7%'),
+    ('⚡U5', ['近1季財報EPS大幅優於預期(≥10%)', '均線多頭排列(5>20>60且站上月線)', '近5日跌幅≥8%(短線超跌)'], 2, '2日勝率 60.7%→57.3%，平均 +1.0%'),
+    ('⚡U6', ['近20日強於大盤≥10%', '毛利率連2季年增', '近5日跌幅≥8%(短線超跌)'], 1, '1日勝率 62.0%→56.7%，平均 +0.6%'),
+]
+
+
+def short_hits(row, chg=None):
+    """2026-12-14 ⚡短線組合命中 → 例：'⚡U1(持3日)'"""
+    try:
+        hit = [k for k, combo, _, _ in SHORT_COMBOS if matched_combos(row, [combo])]
+    except Exception:  # noqa
+        return ''
+    days = {k: d for k, _, d, _ in SHORT_COMBOS}
+    return ' '.join(f'{k}(持{days[k]}日)' for k in hit)
+
+
+def short_combo_note():
+    return '　'.join(f'{k}＝' + '＋'.join(c) + f'：{t}' for k, c, _, t in SHORT_COMBOS)
+
+
 def score_label(t):
     return '積極做多' if t >= 80 else '可考慮進場' if t >= 65 else '觀望' if t >= 50 else '不建議進場'
 
@@ -5423,6 +5448,17 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dat
             rec = dict(evalDate=d, stockId=sid, S=S, dte=round(T * 365), exp=exp, K_atm=k_atm, K_otm=k_otm)
             if only_dates:
                 rec['factorRank'] = only_dates.get(d)
+                # 2026-12-11c 權利金方案比較：多抓價外買權 105%／110%、價外賣權 95%，以及到期日股價
+                for nm, lst, mult in (('C105', calls, 1.05), ('C110', calls, 1.10), ('P95', puts, 0.95)):
+                    rx, kx = (None, 0, 0), None
+                    for c in sorted(lst, key=lambda c: abs(c['k'] - mult * S))[:3]:
+                        if abs(c['k'] / S - mult) > 0.035:
+                            continue
+                        rx, kx = _px(c), c['k']
+                        if rx[0]:
+                            break
+                    rec[f'K_{nm}'], rec[f'px{nm}'], rec[f'vol{nm}'] = kx, rx[0], rx[1]
+                rec['S_exp'] = opt_exp_price(raw, closes, d, exp)
             for nm, kk, r_ in (('C', k_atm, rc), ('P', k_atm, rp), ('Potm', k_otm, ro)):
                 rec[f'nb{nm}'] = r_[2]
                 rec[f'px{nm}'], rec[f'vol{nm}'] = r_[0], r_[1]
@@ -5452,6 +5488,89 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dat
             raise
     _PG_STAT['cur'].pop(sid, None)
     return out
+
+
+def opt_exp_price(raw, adj_closes, d, exp):
+    """到期日（遇假日往前找）的未還原收盤價；期間有分割（未還原與還原的漲跌幅差超過 10%）回 None"""
+    try:
+        if exp >= dt.date.today().isoformat():
+            return None
+        ks = [k for k in raw if d < k <= exp]
+        if not ks:
+            return None
+        e = max(ks)
+        if (dt.date.fromisoformat(exp) - dt.date.fromisoformat(e)).days > 5:
+            return None
+        r_raw = raw[e][0] / raw[d][0]
+        if e in adj_closes and d in adj_closes:
+            r_adj = adj_closes[e] / adj_closes[d]
+            if abs(r_raw / r_adj - 1) > 0.10:
+                return None
+        return raw[e][0]
+    except Exception:  # noqa
+        return None
+
+
+OPT_PREM_STRATS = [   # (名稱, 需要的欄位, 說明)
+    ('持股（不做選擇權）', (), '到期日股價／買進價'),
+    ('掩護性買權 價平', ('pxC', 'K_atm'), '持股＋賣價平買權：漲幅鎖在權利金'),
+    ('掩護性買權 105%', ('pxC105', 'K_C105'), '持股＋賣 5% 價外買權'),
+    ('掩護性買權 110%', ('pxC110', 'K_C110'), '持股＋賣 10% 價外買權'),
+    ('賣賣權 價平（現金擔保）', ('pxP', 'K_atm'), '不持股，擺現金賣價平賣權'),
+    ('賣賣權 95%（現金擔保）', ('pxP95', 'K_P95'), '擺現金賣 5% 價外賣權'),
+    ('賣賣權 92%（現金擔保）', ('pxPotm', 'K_otm'), '擺現金賣約 8% 價外賣權'),
+]
+
+
+def opt_premium_compare(df, topn=10, slip=0.10, fee=0.65, cash_y=0.04):
+    """2026-12-11c 因子前N名 × 權利金方案：每個換股日取因子排名前 topn 檔，各方案持有到選擇權到期，等權平均 → 串成淨值。
+    slip＝賣出權利金打折（收盤價當成交價太樂觀，扣買賣價差）；fee＝每口手續費（美元，100 股）；cash_y＝現金擔保部位的年利率"""
+    need = {'S_exp', 'factorRank'}
+    if not need <= set(df.columns):
+        return None, None
+    x = df.dropna(subset=['S_exp']).copy()
+    x = x[x.factorRank <= topn]
+    if x.empty:
+        return None, None
+    S, ST = x.S, x.S_exp
+    T = x.dte.clip(lower=1) / 365
+    R = {}
+    for nm, cols, _ in OPT_PREM_STRATS:
+        if not cols:
+            R[nm] = ST / S - 1
+            continue
+        px_, k_ = cols
+        if px_ not in x or k_ not in x:
+            continue
+        prem = x[px_] * (1 - slip) - fee / 100
+        K = x[k_]
+        if nm.startswith('掩護'):
+            R[nm] = (np.minimum(ST, K) + prem) / S - 1
+        else:
+            R[nm] = (prem - np.maximum(K - ST, 0)) / K + cash_y * T
+        R[nm] = R[nm].where(x[px_].notna() & K.notna())
+    R = pd.DataFrame(R)
+    R['evalDate'] = x.evalDate.values
+    per = R.groupby('evalDate').mean()          # 每個換股日：等權平均（缺資料的那檔不算）
+    cnt = R.groupby('evalDate').count()
+    dates = sorted(per.index)
+    span_y = max((dt.date.fromisoformat(dates[-1]) - dt.date.fromisoformat(dates[0])).days / 365 + float(x.dte.mean()) / 365, 0.1)
+    big = per['持股（不做選擇權）'] >= per['持股（不做選擇權）'].quantile(0.8)
+    bad = per['持股（不做選擇權）'] <= per['持股（不做選擇權）'].quantile(0.2)
+    rows, navs = [], {}
+    for nm, _, note in OPT_PREM_STRATS:
+        if nm not in per or per[nm].notna().sum() < 3:
+            continue
+        r = per[nm].fillna(0)
+        nav = (1 + r).cumprod()
+        navs[nm] = nav
+        dd = (nav / nav.cummax() - 1).min()
+        rows.append({'方案': nm, '說明': note, '期數': int(per[nm].notna().sum()), '平均每檔取樣數': round(cnt[nm].mean(), 1),
+                     '年化報酬%': round((nav.iloc[-1] ** (1 / span_y) - 1) * 100, 1), '最大回撤%': round(min(dd, 0) * 100, 1),
+                     '每期平均%': round(r.mean() * 100, 2), '每期勝率%': round((r > 0).mean() * 100),
+                     '最差一期%': round(r.min() * 100, 1), '大漲期（前20%）平均%': round(r[big].mean() * 100, 1),
+                     '大跌期（後20%）平均%': round(r[bad].mean() * 100, 1)})
+    return pd.DataFrame(rows), pd.DataFrame(navs)
 
 
 OPT_CKPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'opt_ckpt_us.csv.gz')   # 2026-12-02d 選擇權回測伺服器端進度
@@ -5812,6 +5931,141 @@ def opt_analyze(df, min_n=15):
     return pd.DataFrame(rows)
 
 
+# ── 2026-12-14 📊 預估成長排行榜：FMP /analyst-estimates（分析師共識）→ 今年／下年度、下一季營收與 EPS 預估成長 ──
+GROWTH_MIN_ANALYSTS = 3
+
+
+def _est_rows(j):
+    """整理 /analyst-estimates 回傳 → 依日期排序 [(date, revAvg, epsAvg, nRev, nEps)]（相容舊版 v3 欄位名）"""
+    out = []
+    for r in j if isinstance(j, list) else []:
+        d = str(r.get('date') or '')[:10]
+        rv = r.get('revenueAvg', r.get('estimatedRevenueAvg'))
+        ep = r.get('epsAvg', r.get('estimatedEpsAvg'))
+        nr = r.get('numAnalystsRevenue', r.get('numberAnalystEstimatedRevenue'))
+        ne = r.get('numAnalystsEps', r.get('numberAnalystsEstimatedEps'))
+        if d:
+            out.append((d, rv, ep, nr, ne))
+    return sorted(out)
+
+
+def _g(a, b):
+    """成長率%：基期 ≤0 時回 None（EPS 由虧轉盈另外標示）"""
+    try:
+        if a is None or b is None or b <= 0:
+            return None
+        return round((a / b - 1) * 100, 1)
+    except Exception:  # noqa
+        return None
+
+
+def growth_one(sid, token, today=None):
+    """一檔的預估成長：年度用本會計年度（FY0，尚未結束）與下年度（FY1）；季度用下一季（Q1）對去年同季（Q1−4）"""
+    today = today or dt.date.today().isoformat()
+    rec = {'股票': sid}
+    A = _est_rows(fmp_get('/analyst-estimates', dict(symbol=to_fmp_symbol(sid), period='annual', page=0, limit=20), token))
+    fut = [r for r in A if r[0] >= today]
+    past = [r for r in A if r[0] < today]
+    if fut:
+        f0 = fut[0]
+        f1 = fut[1] if len(fut) > 1 else None
+        p1 = past[-1] if past else None
+        rec.update({'本年度': f0[0][:7], '分析師數': f0[4] or f0[3]})
+        if p1:
+            rec['今年營收成長%'] = _g(f0[1], p1[1])
+            rec['今年EPS成長%'] = _g(f0[2], p1[2])
+            if p1[2] is not None and f0[2] is not None and p1[2] <= 0 < f0[2]:
+                rec['備註'] = '今年轉盈'
+        if f1:
+            rec['下年度營收成長%'] = _g(f1[1], f0[1])
+            rec['下年度EPS成長%'] = _g(f1[2], f0[2])
+            if f0[2] is not None and f1[2] is not None and f0[2] <= 0 < f1[2]:
+                rec['備註'] = (rec.get('備註', '') + ' 下年度轉盈').strip()
+    try:
+        Q = _est_rows(fmp_get('/analyst-estimates', dict(symbol=to_fmp_symbol(sid), period='quarter', page=0, limit=40), token))
+        qf = [r for r in Q if r[0] >= today]
+        if qf:
+            q1 = qf[0]
+            d1 = dt.date.fromisoformat(q1[0])
+            yago = [r for r in Q if abs((dt.date.fromisoformat(r[0]) - (d1 - dt.timedelta(days=365))).days) <= 20]
+            rec['下一季'] = q1[0][:7]
+            if yago:
+                rec['下一季營收YoY%'] = _g(q1[1], yago[-1][1])
+                rec['下一季EPS YoY%'] = _g(q1[2], yago[-1][2])
+    except Exception as ex:  # noqa — 季度預估可能需要較高方案
+        rec['_qerr'] = str(ex)[:120]
+    return rec
+
+
+def render_growth_rank(st, ss, K):
+    st.markdown('### 📊 預估成長排行榜（分析師共識）')
+    st.caption('資料：FMP /analyst-estimates。今年＝本會計年度（尚未結束）對上一年度；下年度＝下一個會計年度對本年度；下一季＝下一季對去年同季。'
+               '都是分析師「預估」值，常常會再上修或下修；EPS 基期 ≤0（虧損）時不算成長率，改在備註標示轉盈。'
+               '⚠️ 之前的回測顯示：美股「財報優於預期」這類條件加進因子選股沒有幫助，這份排行榜適合拿來了解基本面，不是買進訊號。')
+    tok = ss.get('token')
+    if not tok:
+        st.info('請先在側欄輸入 FMP API Key。')
+        return
+    B = ss.get('batch') or {}
+    srcs = ['S&P500＋Nasdaq-100（約520檔，約1,040次查詢）', 'Nasdaq-100（約100檔）']
+    if B.get('results'):
+        srcs.insert(0, f"目前批次分析的股票（{len(B['results'])} 檔）")
+    c1, c2, c3 = st.columns([2, 1.3, 1])
+    src = c1.radio('股票範圍', srcs, key='gr_src')
+    key = c2.selectbox('排序', ['下年度EPS成長%', '下年度營收成長%', '今年EPS成長%', '今年營收成長%', '下一季EPS YoY%', '下一季營收YoY%'], key='gr_key')
+    mina = c3.number_input('最少分析師數', 0, 30, GROWTH_MIN_ANALYSTS, key='gr_mina')
+    if src.startswith('目前批次'):
+        ids = [str(r['stockId']) for r in B['results']]
+        nm = {str(r['stockId']): r.get('name', '') for r in B['results']}
+    elif src.startswith('S&P'):
+        ids = list(dict.fromkeys(list(SP500_LIST) + list(NASDAQ100_LIST)))
+        nm = dict(SP500_NAMES)
+    else:
+        ids = list(NASDAQ100_LIST)
+        nm = dict(SP500_NAMES)
+    if st.button(f'🔄 抓取 {len(ids)} 檔的分析師預估', key='gr_go'):
+        prog = st.progress(0.0, text='抓取中…')
+        rows, errs = [], []
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            futs = {ex.submit(growth_one, sid, tok): sid for sid in ids}
+            for i, f in enumerate(as_completed(futs)):
+                try:
+                    rows.append(f.result())
+                except Exception as e:  # noqa
+                    errs.append(f'{futs[f]}：{str(e)[:80]}')
+                prog.progress((i + 1) / len(ids), text=f'抓取中… {i + 1}/{len(ids)}')
+        prog.empty()
+        ss['growth_rank'] = dict(rows=rows, errs=errs, src=src, time=dt.datetime.now().strftime('%m/%d %H:%M'))
+    G = ss.get('growth_rank')
+    if not G:
+        return
+    df = pd.DataFrame(G['rows'])
+    if df.empty:
+        st.warning('沒有取得任何預估資料。' + ('；'.join(G['errs'][:3]) if G['errs'] else ''))
+        return
+    qerr = df['_qerr'].dropna().iloc[0] if '_qerr' in df and df['_qerr'].notna().any() else None
+    df = df.drop(columns=[c for c in ('_qerr',) if c in df])
+    df.insert(1, '名稱', df['股票'].map(lambda x: nm.get(x, '')))
+    if mina and '分析師數' in df:
+        df = df[pd.to_numeric(df['分析師數'], errors='coerce').fillna(0) >= mina]
+    if key in df:
+        df = df.sort_values(key, ascending=False, na_position='last')
+    cols = [c for c in ['股票', '名稱', '本年度', '分析師數', '今年營收成長%', '今年EPS成長%', '下年度營收成長%', '下年度EPS成長%',
+                        '下一季', '下一季營收YoY%', '下一季EPS YoY%', '備註'] if c in df]
+    df = df[cols].reset_index(drop=True)
+    df.index = df.index + 1
+    st.caption(f"{G['time']} 抓取：{len(G['rows'])} 檔有資料，失敗 {len(G['errs'])} 檔；篩選後 {len(df)} 檔，依「{key}」排序")
+    if qerr:
+        st.warning(f'季度預估抓取失敗（可能是方案不支援 period=quarter）：{qerr}')
+    st.dataframe(df, use_container_width=True, height=600)
+    st.download_button('📥 下載排行榜 CSV', df.to_csv(index_label='排名').encode('utf-8-sig'),
+                       f'預估成長排行榜_{dt.date.today()}.csv', 'text/csv', key='gr_dl')
+    if G['errs']:
+        with st.expander(f"失敗 {len(G['errs'])} 檔"):
+            st.write('；'.join(G['errs'][:50]))
+
+
 def render_options_bt(st, ss, K):
     st.markdown('#### 🧪 選擇權訊號回測（Polygon.io／Massive）')
     st.caption('用歷史選擇權權利金反推隱含波動率，測「買賣權IV差」「偏斜」「價平IV」與它們的變化，能不能預測股價之後 5／10／20 天的表現。'
@@ -6006,12 +6260,38 @@ def render_options_bt(st, ss, K):
             st.dataframe(res, use_container_width=True, hide_index=True)
         else:
             st.warning('樣本太少：每個取樣日要至少 15 檔有資料才能排序。')
+        if 'factorRank' in df.columns:
+            render_opt_premium(st, df)
         import gzip
         buf = io.BytesIO()
         with gzip.GzipFile(fileobj=buf, mode='wb') as gz:
             gz.write(df.to_csv(index=False).encode('utf-8'))
         st.download_button('💾 下載選擇權訊號原始紀錄（.csv.gz，給 Claude 分析）', buf.getvalue(),
                            file_name=f'選擇權訊號回測_{dt.date.today()}.csv.gz', mime='application/gzip', key='opt_dl', on_click='ignore')
+
+
+def render_opt_premium(st, df):
+    """2026-12-11c 因子名單 × 權利金方案比較"""
+    st.markdown('#### 💰 因子名單 × 權利金方案比較')
+    if 'S_exp' not in df.columns or df['S_exp'].notna().sum() == 0:
+        st.info('這份紀錄沒有到期日股價（2026-12-11c 以前跑的，或選擇權都還沒到期）。股票池選「因子選股前N名」重新跑才有。')
+        return
+    st.caption('每個換股日取因子排名前 N 檔，各方案都持有到那次選擇權到期（約 30 天），等權平均後串成淨值。'
+               '掩護性買權＝持股＋賣買權；現金擔保賣權＝不持股、擺現金賣賣權（被指派就等於用履約價買進）。'
+               '權利金用當天收盤價，實際成交通常較差，所以先打折（滑價）再扣手續費。')
+    c1, c2, c3, c4 = st.columns(4)
+    topn = c1.selectbox('取因子前 N 名', [5, 10, 20, 50], index=1, key='opp_topn')
+    slip = c2.slider('權利金滑價 %', 0, 30, 10, 5, key='opp_slip') / 100
+    fee = c3.number_input('每口手續費（美元）', 0.0, 5.0, 0.65, 0.05, key='opp_fee')
+    cy = c4.slider('現金利率 %（現金擔保部位）', 0.0, 6.0, 4.0, 0.5, key='opp_cy') / 100
+    tab, nav = opt_premium_compare(df, int(topn), slip, fee, cy)
+    if tab is None or tab.empty:
+        st.warning('可用的紀錄太少（需要已到期、排名在前 N 名內的取樣）。')
+        return
+    st.dataframe(tab, use_container_width=True, hide_index=True)
+    st.line_chart(nav)
+    st.caption('⚠️ 看「大漲期平均」：因子策略的報酬主要來自大漲的幾期，掩護性買權會把這部分賣掉。'
+               '期數少於 20 時結果很不穩，只看方向。每期約 30 天，換股間隔建議選 20 個交易日，期間才不會重疊。')
 
 
 def render_market_pred(st, ss, K):
@@ -7080,6 +7360,7 @@ def summary_frame(results, extras_flags, K, live=None):
                                                 for v in (r['row'].get('sectorAbove20'), r['row'].get('sectorAbove60'))))
         rec['回後買上漲'] = '✅ 符合進場' if pb['allPass'] else f"❌ {pb['requiredPassed']}/{pb['requiredTotal']}"
         rec['型態確認'] = pt_icon + ' ' + ('、'.join(pnames) if pnames else '無')
+        rec['⚡短線'] = short_hits(r['row'], rec.get('漲跌幅%'))   # 2026-12-14
         def _t(c, kind):
             bt = best_t(combo_stats(c, kind, K, live))
             return f'(t{bt:.1f})' if bt is not None else ''
@@ -7163,7 +7444,7 @@ def summary_frame(results, extras_flags, K, live=None):
     # 欄位順序：股票、名稱之後依序放 股價、漲跌幅%、選股型命中、指定組合命中、型態確認；不顯示 評等、命中數、+DI/-DI/ADX/ADXR
     df = df.rename(columns={'收盤': '股價'}).drop(columns=['評等', '命中數', '+DI', '-DI', 'ADX', 'ADXR'], errors='ignore')
     mark_top(df)
-    front = ['類股', '股票', '名稱', '🏅標示', '股價', '漲跌幅%', '最高勝率%', '最高飆股率%', '飆股率筆數', '🎯回檔飆股', '命中類別數', '組合型態', '大盤適用', '選股型命中', '指定組合命中', '回測高勝率命中', '回測飆股命中', '型態確認', '財報日']
+    front = ['類股', '股票', '名稱', '🏅標示', '股價', '漲跌幅%', '最高勝率%', '最高飆股率%', '飆股率筆數', '🎯回檔飆股', '命中類別數', '組合型態', '大盤適用', '選股型命中', '指定組合命中', '回測高勝率命中', '回測飆股命中', '型態確認', '⚡短線', '財報日']
     return df[[c for c in front if c in df.columns] + [c for c in df.columns if c not in front]]
 
 
@@ -8309,7 +8590,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-11b 選擇權回測：每完成 1 檔就存進度（不用等整段）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-14b 📊 預估成長排行榜（分析師共識：今年／下年度／下一季）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -8808,7 +9089,7 @@ def main():
                 ss['bt_loaded_name'] = None
                 det.caption(f"回測完成：{stt['saved']:,} 筆評估紀錄，失敗 {stt['failed']} 檔")
 
-    tab_batch, tab_track, tab_bt, tab_mp, tab_opt = st.tabs(['📋 批次分析', '📈 命中追蹤', '🔬 歷史回測', '🔮 大盤預測', '🧪 選擇權訊號'])
+    tab_batch, tab_track, tab_bt, tab_mp, tab_opt, tab_gr = st.tabs(['📋 批次分析', '📈 命中追蹤', '🔬 歷史回測', '🔮 大盤預測', '🧪 選擇權訊號', '📊 成長排行'])
     with tab_batch:
         render_batch(st, ss, K)
     with tab_track:
@@ -8819,6 +9100,8 @@ def main():
         render_market_pred(st, ss, K)
     with tab_opt:
         render_options_bt(st, ss, K)
+    with tab_gr:
+        render_growth_rank(st, ss, K)
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -9168,6 +9451,7 @@ def render_batch(st, ss, K):
     f_pb = c1.radio('進場條件', ['全部', '✅ 符合進場', '❌ 不符合'], horizontal=True)
     f_sc = c2.radio('評分', ['全部', '80+', '65-79', '50-64', '<50'], horizontal=True)
     f_pt = c3.radio('型態確認', ['全部', '✅ 已突破', '🔥 剛突破', '🕒 成形中', '－ 無'], horizontal=True)
+    st.caption('⚡短線組合（摘要表「⚡短線」欄，持有天數標在後面；回測挑出的 1～3 日勝率最高組合，實際勝率可能再低 2～3 個百分點）：' + short_combo_note())
     kw = c4.text_input('搜尋代號/名稱')
     m = pd.Series(True, index=df.index)
     if f_pb != '全部':
