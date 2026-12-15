@@ -430,6 +430,10 @@ def check_pullback_buy(b: Bars, e):
                         if kNow is not None else 'KD資料不足'))
     allPass &= c8
 
+    c10 = C[last] > H[prev]   # 2026-12-15 講義2-2：轉強要用「收盤」突破前一日高點（④ 用盤中高點，為了回測一致不改）
+    results.append(dict(label='⑩收盤突破前一日高點（加分項，講義2-2）', pass_=c10, required=False,
+                        detail=f'收盤={C[last]:.2f}  昨高={H[prev]:.2f}'))
+
     reqT = sum(1 for r in results if r['required'])
     reqP = sum(1 for r in results if r['required'] and r['pass_'])
     bonus = sum(1 for r in results if not r['required'] and r['pass_'])
@@ -1165,6 +1169,244 @@ def trim_rows(rows, days):
     return [r for r in rows if r['date'] >= cut]
 
 
+
+# ── 2026-12-15 朱家泓講義第2章（K線）：今日K棒分級、高／低檔變盤線、紅黑K組合、大量長紅1/2價、高點大量黑K ──
+#    只顯示提醒、並存進回測紀錄（k* 欄位）供日後驗證；不改任何選股／買賣規則。
+#    注意：已驗證過的夜星、母子懷抱（高檔）在台美股出現後多半續漲，和講義「高檔變盤＝反轉」相反 → 這些警示要等回測驗證
+KBAR_BIG, KBAR_MID = 6.5, 3.5     # 講義2-4／2-5：開盤到收盤 >6.5% 長紅（黑）、3.5～6.5% 中紅（黑）、<3.5% 小紅（黑）
+KBAR_VOL = 1.5                    # 大量＝成交量 ≥ 20日均量 1.5 倍
+KBAR_LIMIT = False               # 台股有 ±10% 漲跌停
+KBAR_POS = 0.70                   # 高檔＝收盤位於前20日高低區間 70% 以上；低檔＝30% 以下
+
+
+def _kb_body(b, i):
+    o, c = b.open[i], b.close[i]
+    return (c - o) / o * 100 if o else 0.0
+
+
+def _kb_pos(b, i, n=20):
+    s = max(0, i - n)
+    hi, lo = max(b.high[s:i + 1]), min(b.low[s:i + 1])
+    return (b.close[i] - lo) / (hi - lo) if hi > lo else 0.5
+
+
+def _kb_bigvol(b, i):
+    v = b.vm20[i]
+    return bool(v) and b.volume[i] >= KBAR_VOL * v
+
+
+def kbar_grade(b, i):
+    x = _kb_body(b, i)
+    if abs(x) < 1e-9:
+        return '平盤'
+    side = '紅' if x > 0 else '黑'
+    ax = abs(x)
+    return ('長' if ax > KBAR_BIG else '中' if ax >= KBAR_MID else '小') + side
+
+
+def kbar_turn_type(b, i):
+    """講義2-6／2-7 變盤線（不分位置）：十字線、墓碑線、長T線、紡錘線、反鎚線、鎚子／吊人線；振幅太小（<2%）不算"""
+    o, h, l, c = b.open[i], b.high[i], b.low[i], b.close[i]
+    pc = b.close[i - 1] if i >= 1 else c
+    R = h - l
+    if R <= 0 or not pc or R / pc < 0.02:
+        return None
+    B = abs(c - o)
+    up, dn = h - max(o, c), min(o, c) - l
+    if B <= 0.1 * R:
+        if dn <= 0.1 * R and up >= 0.6 * R:
+            return '墓碑線'
+        if up <= 0.1 * R and dn >= 0.6 * R:
+            return '長T線'
+        if up >= 0.25 * R and dn >= 0.25 * R:
+            return '十字線'
+    if B <= 0.35 * R:
+        if up >= 2 * B and up >= 0.5 * R and dn <= 0.15 * R:
+            return '反鎚線'
+        if dn >= 2 * B and dn >= 0.5 * R and up <= 0.15 * R:
+            return '鎚子線'
+        if up >= 0.25 * R and dn >= 0.25 * R:
+            return '紡錘線'
+    return None
+
+
+def _ma_at(c, e, n):
+    return sum(c[e - n + 1:e + 1]) / n if e + 1 >= n else None
+
+
+def ma_stack(b, e):
+    """2026-12-15 講義3-4 均線排列：6＝6線多排(5>10>20>60>120>240 且站上月線)、4＝4線多排(5>10>20>60 都向上且站上月線)、
+    3＝3線多排(5>10>20 都向上且站上月線)、-3＝3線空排(5<10<20 都向下)、0＝其他。
+    台股10年回測（20日／60日超額）：6線 +1.48%／+3.64%（10/10年）、4線 +0.93%／+2.22%、3線 +0.53%／+1.24%、3線空排 −0.33%（t −4.5）；
+    S/W候選＋4或6線多排 20日 +2.4～2.6%（候選平均 +1.7%）。美股全部無效 → 美股只顯示"""
+    try:
+        c = b.close
+        m = {n: _ma_at(c, e, n) for n in (5, 10, 20, 60, 120, 240)}
+        p = {n: _ma_at(c, e - 1, n) for n in (5, 10, 20, 60)}
+        if any(m[n] is None for n in (5, 10, 20)) or any(p[n] is None for n in (5, 10, 20)):
+            return 0
+        up = {n: (m[n] is not None and p[n] is not None and m[n] > p[n]) for n in (5, 10, 20, 60)}
+        above = c[e] > m[20]
+        if m[240] is not None and above and m[5] > m[10] > m[20] > m[60] > m[120] > m[240]:
+            return 6
+        if m[60] is not None and above and m[5] > m[10] > m[20] > m[60] and all(up[n] for n in (5, 10, 20, 60)):
+            return 4
+        if above and m[5] > m[10] > m[20] and all(up[n] for n in (5, 10, 20)):
+            return 3
+        if m[5] < m[10] < m[20] and not any(up[n] for n in (5, 10, 20)) and m[5] < p[5] and m[10] < p[10] and m[20] < p[20]:
+            return -3
+    except Exception:  # noqa
+        pass
+    return 0
+
+
+MA_STACK_LABEL = {6: '6線多排', 4: '4線多排', 3: '3線多排', -3: '3線空排', 0: ''}
+
+
+def zhu_trend(b, e):
+    """2026-12-15 朱家泓講義 1-2／1-3：5日線轉折波，最近兩個頭、兩個底 → 多頭／空頭／盤整（美股只顯示）"""
+    zz = b.zigzag(e)
+    H = [p[1] for p in zz if p[2] == 'H']
+    L = [p[1] for p in zz if p[2] == 'L']
+    if len(H) < 2 or len(L) < 2:
+        return '－'
+    if H[-1] > H[-2] and L[-1] > L[-2]:
+        return '多頭'
+    if H[-1] < H[-2] and L[-1] < L[-2]:
+        return '空頭'
+    return '盤整'
+
+
+WAIT_PAT = {'hs': '頭肩底', 'chs': '複式頭肩底', 'nb': 'N字底', 'tb': '三重底', 'rb': '圓弧底', 'fb': '一字底'}
+
+
+def wait_tags(b, e, pt):
+    """2026-12-15 講義5-6 獵兔計畫：鎖股名單每檔在「等什麼」（只顯示，不改規則）"""
+    tags = []
+    try:
+        R = {x['id']: x for x in (pt or {}).get('results', [])}
+        w = lambda k: k in R and R[k]['formed'] and not R[k]['breakout']
+        if w('kbp'):
+            tags.append('等K線橫盤突破')
+        if w('abc'):
+            tags.append('等ABC突破')
+        ps = [nm for k, nm in WAIT_PAT.items() if w(k)]
+        if ps:
+            tags.append('等型態（' + '、'.join(ps) + '）')
+        if w('blackk'):
+            tags.append('等突破大量黑K')
+        if w('pbup'):
+            tags.append('等上漲（已回檔，等紅K）')
+        zt = zhu_trend(b, e)
+        m20 = b.ma20[e]
+        if zt == '空頭':
+            tags.append('等打底')
+        elif zt == '盤整':
+            tags.append('等突破')
+        elif zt == '多頭' and m20 and b.close[e] / m20 - 1 > 0.10:
+            tags.append('等拉回（離月線>10%）')
+    except Exception:  # noqa
+        pass
+    return '、'.join(tags)
+
+
+def kbar_info(b, e, limit=KBAR_LIMIT):
+    """回傳 dict(label=今日K棒文字, warn=[警示…], note=[參考…], flags={回測欄位})"""
+    out = dict(label='', warn=[], note=[], flags={})
+    try:
+        if e < 21 or b.open[e] is None:
+            return out
+        F = out['flags']
+        bd = _kb_body(b, e)
+        pos = _kb_pos(b, e)
+        hiZ, loZ = pos >= KBAR_POS, pos <= 1 - KBAR_POS
+        pc = b.close[e - 1]
+        chg = (b.close[e] - pc) / pc * 100 if pc else 0
+        g = kbar_grade(b, e)
+        tt = kbar_turn_type(b, e)
+        if tt == '鎚子線' and hiZ:
+            tt = '吊人線'
+        if limit and chg <= -9.5:
+            tt = '跌停'
+        elif limit and chg >= 9.5:
+            tt = '漲停'
+        zone = '高檔' if hiZ else '低檔' if loZ else ''
+        out['label'] = f'{g} {bd:+.1f}%' + (f'｜{zone}{tt}' if tt and zone else (f'｜{tt}' if tt else '')) + ('｜大量' if _kb_bigvol(b, e) else '')
+        F['kBody'] = round(bd, 2)
+        F['kTurnHi'] = int(bool(tt) and hiZ and tt not in ('漲停',)) or int(hiZ and bd <= -KBAR_BIG)
+        F['kTurnLo'] = int(bool(tt) and loZ and tt not in ('跌停',)) or int(loZ and bd >= KBAR_BIG)
+        if F['kTurnHi']:
+            out['note'].append(f'高檔變盤線（{tt or "長黑"}，講義2-6：注意次日）')
+        if F['kTurnLo']:
+            out['note'].append(f'低檔變盤線（{tt or "長紅"}，講義2-7：注意次日）')
+        # 講義2-2：收盤突破前一日高點＝多方轉強；收盤跌破前一日低點＝空方轉強
+        F['kCloseUp'] = int(b.close[e] > b.high[e - 1])
+        F['kCloseDn'] = int(b.close[e] < b.low[e - 1])
+        # 講義2-6：高檔「中長紅＋中長黑」兩根組合
+        b1, b2 = _kb_body(b, e - 1), bd
+        F['kComboHi'] = 0
+        if _kb_pos(b, e - 1) >= KBAR_POS and b1 >= KBAR_MID and b2 <= -KBAR_MID:
+            o1, c1, l1 = b.open[e - 1], b.close[e - 1], b.low[e - 1]
+            o2, c2 = b.open[e], b.close[e]
+            kind = ('破底貫穿' if c2 < l1 else '長黑吞噬' if (o2 >= c1 and c2 <= o1) else
+                    '烏雲罩頂' if (o2 > c1 and c2 < (o1 + c1) / 2) else '母子懷抱' if (o2 <= c1 and c2 >= o1) else '長紅長黑')
+            F['kComboHi'] = 1
+            out['warn'].append(f'高檔紅黑K組合（{kind}，講義2-6：次日開低確認止漲）')
+        # 講義2-7：低檔「中長黑＋中長紅」止跌組合
+        F['kComboLo'] = int(_kb_pos(b, e - 1) <= 1 - KBAR_POS and b1 <= -KBAR_MID and b2 >= KBAR_MID)
+        if F['kComboLo']:
+            out['note'].append('低檔黑紅K組合（講義2-7：止跌訊號，注意次日）')
+        # 講義2-9：大量長紅K日後跌破 1/2 價 → 多方轉弱；高檔更要小心做頭
+        F['kHalfBrk'] = F['kHalfBrkHi'] = 0
+        for j in range(e - 1, max(0, e - 10) - 1, -1):
+            if _kb_body(b, j) >= KBAR_MID and _kb_bigvol(b, j):
+                half = (b.high[j] + b.low[j]) / 2
+                if b.close[e] < half and b.close[e - 1] >= half:
+                    F['kHalfBrk'] = 1
+                    F['kHalfBrkHi'] = int(_kb_pos(b, j) >= KBAR_POS)
+                    out['warn'].append(f'跌破 {e - j} 天前大量長紅的 1/2 價 {half:.2f}（講義2-9：多方轉弱'
+                                       + ('，高檔做頭機率大）' if F['kHalfBrkHi'] else '）'))
+                break
+        # 講義2-5：多頭高點出現大量（中）長黑 → 止漲訊號；次日下殺（收盤跌破長黑低點）要立刻出場
+        F['kBigBlackHi'] = int(hiZ and bd <= -KBAR_MID and _kb_bigvol(b, e))
+        if F['kBigBlackHi']:
+            out['warn'].append('高點大量黑K（講義2-5：止漲訊號，注意次日）')
+        F['kBigBlackBrk'] = int(_kb_pos(b, e - 1) >= KBAR_POS and b1 <= -KBAR_MID and _kb_bigvol(b, e - 1)
+                                and b.close[e] < b.low[e - 1])
+        if F['kBigBlackBrk']:
+            out['warn'].append('昨天高點大量黑K、今天收盤再破低（講義2-5：立刻出場）')
+        # 2026-12-15 講義4-7 高檔異量（用收盤價算前20日位置，跟回測一致）
+        c20 = b.close[e - 19:e + 1]
+        cpos = (b.close[e] - min(c20)) / (max(c20) - min(c20)) if max(c20) > min(c20) else 0.5
+        v0, v1, vm, vmp = b.volume[e], b.volume[e - 1], b.vm20[e], b.vm20[e - 1]
+        F['kHugeVolBlack'] = int(cpos >= KBAR_POS and bool(vm) and v0 >= 2.5 * vm and v1 > 0 and v0 >= 2 * v1 and chg <= -2)
+        F['kVolRun2'] = int(cpos >= KBAR_POS and bool(vm) and bool(vmp) and v0 >= 2 * vm and v1 >= 2 * vmp)
+        if limit and F['kHugeVolBlack']:   # 台股回測：之後60日平均落後大盤 2.8%、10年中8年為負
+            out['warn'].append('高檔爆天量收黑（講義4-7：一日反轉風險，回測60日平均落後大盤約2.8%）')
+        if (not limit) and F['kVolRun2']:   # 美股回測：20日超額 −0.94%（t −3.7），10年都為負；台股反而續漲 → 台股不警示
+            out['warn'].append('高檔連2天爆大量（講義4-7：回測20日平均落後大盤約1%，10年都為負）')
+        F['maStack'] = ma_stack(b, e)
+        # 2026-12-15 講義11-2 勿進場：連續急漲後高檔大量長紅（漲≥6.5%、量≥2倍均量、前20日位置≥90%、前兩天也上漲）
+        _p1, _p2 = b.close[e - 2], b.close[e - 3]
+        F['kHotRed'] = int(chg >= 6.5 and bool(vm) and v0 >= 2 * vm and cpos >= 0.9
+                           and b.close[e - 1] > _p1 and _p1 > _p2)
+        if (not limit) and F['kHotRed']:   # 美股回測：S/W候選 20日超額 −0.79%（2/9年）；台股反而 +4.1% → 台股不警示
+            out['warn'].append('連續急漲後高檔大量長紅（講義11-2：勿進場；回測20日落後大盤約0.8%，樣本少）')
+        # 2026-12-15 講義5-3 淘汰⑤：高檔爆大量（≥2倍均量）後連3天下跌（各≥1.5%）
+        F['kVolDrop3'] = 0
+        if e >= 23:
+            k = e - 3
+            ck = b.close[k - 19:k + 1]
+            pk = (b.close[k] - min(ck)) / (max(ck) - min(ck)) if max(ck) > min(ck) else 0.5
+            d3 = all(b.close[j - 1] and (b.close[j] / b.close[j - 1] - 1) <= -0.015 for j in (e - 2, e - 1, e))
+            F['kVolDrop3'] = int(pk >= KBAR_POS and bool(b.vm20[k]) and b.volume[k] >= 2 * b.vm20[k] and d3)
+            if F['kVolDrop3']:
+                out['warn'].append('高檔爆大量後連3天下跌（講義5-3：該淘汰；回測20日落後大盤 台股約0.3%、美股約2%）')
+    except Exception:  # noqa
+        pass
+    return out
+
+
 def build_flag_row(b: Bars, e, bm, pc: PatternCache, vp_params=None, extras=None):
     """回傳 (row, info)：row 是回測／條件旗標用的欄位，info 是批次表格顯示用的明細"""
     vpp = vp_params or VP_DEFAULTS
@@ -1197,6 +1439,7 @@ def build_flag_row(b: Bars, e, bm, pc: PatternCache, vp_params=None, extras=None
         row[VP_SIGTYPE_FIELD[vps['sigType']]] = 1
     for r in pt['results']:
         row['ph_' + r['id']] = int(r['justBroke'])
+    row.update(kbar_info(b, e)['flags'])   # 2026-12-15 講義第2章 K線訊號（回測驗證用）
     ex = extras or {}
     row['divTotal'] = ex.get('divTotal')
     row['priceYoy1q'] = ex.get('priceYoy1q')
@@ -1371,6 +1614,20 @@ def build_condition_flags(df: pd.DataFrame):
         F['型態突破確認'] = eq1('patternBreakout')
     if has('patternJustBroke'):
         F['型態剛形成(剛突破)'] = eq1('patternJustBroke')
+    # 2026-12-15 講義第2章 K線（待回測驗證）
+    for _k, _nm in (('kTurnHi', '高檔變盤線(講義2-6)'), ('kTurnLo', '低檔變盤線(講義2-7)'), ('kComboHi', '高檔紅黑K組合(講義2-6)'),
+                    ('kComboLo', '低檔黑紅K組合(講義2-7)'), ('kHalfBrk', '跌破大量長紅1/2價(講義2-9)'), ('kHalfBrkHi', '高檔跌破大量長紅1/2價(講義2-9)'),
+                    ('kBigBlackHi', '高點大量黑K(講義2-5)'), ('kBigBlackBrk', '高點大量黑K後破低(講義2-5)'), ('kCloseUp', '收盤突破前一日高點(講義2-2)'),
+                    ('kCloseDn', '收盤跌破前一日低點(講義2-2)'), ('kHugeVolBlack', '高檔爆天量收黑(講義4-7)'), ('kVolRun2', '高檔連2天爆大量(講義4-7)'), ('kVolDrop3', '高檔爆大量後連3天下跌(講義5-3)'), ('kHotRed', '連續急漲後高檔大量長紅(講義11-2)')):
+        if has(_k):
+            F[_nm] = eq1(_k)
+    if has('maStack'):   # 2026-12-15 講義3-4
+        F['均線6線多排(講義3-4)'] = df['maStack'].eq(6)
+        F['均線4線以上多排(講義3-4)'] = df['maStack'].ge(4)
+        F['均線3線空排(講義3-4)'] = df['maStack'].eq(-3)
+    if has('kBody'):
+        F['長紅K(實體>6.5%)'] = df['kBody'].ge(KBAR_BIG)
+        F['長黑K(實體>6.5%)'] = df['kBody'].le(-KBAR_BIG)
     if has('pbAllPass'):
         F['回後買上漲全通過'] = eq1('pbAllPass')
     # 2026-10-04 美股新增：財報驚喜／財報後跳空（PEAD）、中期動能（扣近1月）
@@ -5384,7 +5641,7 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dat
             d0 = dt.date.fromisoformat(d)
             try:
                 cons = pg_contracts(sid, d, (d0 + dt.timedelta(days=dte_target - 12)).isoformat(),
-                                    (d0 + dt.timedelta(days=dte_target + 25)).isoformat(), S * 0.82, S * 1.12, pg_key)
+                                    (d0 + dt.timedelta(days=dte_target + 25)).isoformat(), S * (0.76 if only_dates else 0.82), S * 1.12, pg_key)   # 2026-12-14 因子模式多抓價內 80%／85% 買權
             except RuntimeError:
                 raise
             except Exception:  # noqa
@@ -5449,7 +5706,7 @@ def opt_signals_one(sid, fmp_token, pg_key, years, step, dte_target=30, only_dat
             if only_dates:
                 rec['factorRank'] = only_dates.get(d)
                 # 2026-12-11c 權利金方案比較：多抓價外買權 105%／110%、價外賣權 95%，以及到期日股價
-                for nm, lst, mult in (('C105', calls, 1.05), ('C110', calls, 1.10), ('P95', puts, 0.95)):
+                for nm, lst, mult in (('C105', calls, 1.05), ('C110', calls, 1.10), ('P95', puts, 0.95), ('C80', calls, 0.80), ('C85', calls, 0.85)):
                     rx, kx = (None, 0, 0), None
                     for c in sorted(lst, key=lambda c: abs(c['k'] - mult * S))[:3]:
                         if abs(c['k'] / S - mult) > 0.035:
@@ -5519,6 +5776,10 @@ OPT_PREM_STRATS = [   # (名稱, 需要的欄位, 說明)
     ('賣賣權 價平（現金擔保）', ('pxP', 'K_atm'), '不持股，擺現金賣價平賣權'),
     ('賣賣權 95%（現金擔保）', ('pxP95', 'K_P95'), '擺現金賣 5% 價外賣權'),
     ('賣賣權 92%（現金擔保）', ('pxPotm', 'K_otm'), '擺現金賣約 8% 價外賣權'),
+    # 2026-12-14 深價內買權替代持股：每 100 股的錢只拿一部分買買權（同樣股數的曝險），剩下擺現金收利息；持有到到期
+    ('買權替代 價內80%', ('pxC80', 'K_C80'), '買 80% 履約價買權（Delta 約0.85）代替持股，其餘現金生息'),
+    ('買權替代 價內85%', ('pxC85', 'K_C85'), '買 85% 履約價買權代替持股，其餘現金生息'),
+    ('買權槓桿 價內80%（只看權利金報酬）', ('pxC80', 'K_C80'), '全部資金都買 80% 買權：約 4～5 倍槓桿，可能 −100%'),
 ]
 
 
@@ -5544,6 +5805,15 @@ def opt_premium_compare(df, topn=10, slip=0.10, fee=0.65, cash_y=0.04):
             continue
         prem = x[px_] * (1 - slip) - fee / 100
         K = x[k_]
+        if nm.startswith('買權'):   # 買方：權利金加價（滑價）＋手續費
+            ext = (x[px_] - np.maximum(S - K, 0)).clip(lower=0)   # 時間價值；深價內的買賣價差大約是權利金的 0.5%，不是整筆打 slip
+            cost = x[px_] + ext * slip + x[px_] * 0.005 + fee / 100
+            if '槓桿' in nm:
+                R[nm] = np.maximum(ST - K, 0) / cost - 1
+            else:
+                R[nm] = (np.maximum(ST - K, 0) + (S - cost) * (1 + cash_y * T)) / S - 1
+            R[nm] = R[nm].where(x[px_].notna() & K.notna() & (cost < S))
+            continue
         if nm.startswith('掩護'):
             R[nm] = (np.minimum(ST, K) + prem) / S - 1
         else:
@@ -6277,7 +6547,9 @@ def render_opt_premium(st, df):
         st.info('這份紀錄沒有到期日股價（2026-12-11c 以前跑的，或選擇權都還沒到期）。股票池選「因子選股前N名」重新跑才有。')
         return
     st.caption('每個換股日取因子排名前 N 檔，各方案都持有到那次選擇權到期（約 30 天），等權平均後串成淨值。'
-               '掩護性買權＝持股＋賣買權；現金擔保賣權＝不持股、擺現金賣賣權（被指派就等於用履約價買進）。'
+               '掩護性買權＝持股＋賣買權；現金擔保賣權＝不持股、擺現金賣賣權（被指派就等於用履約價買進）；'
+               '買權替代＝用深價內買權代替同樣股數的持股、其餘現金生息（下跌時最多賠權利金）；買權槓桿＝全部資金買買權（高風險，只供參考）。'
+               '滑價對賣方是少收權利金；對買方是多付「時間價值×滑價%＋權利金0.5%」（深價內權利金大多是內含價值，價差比例小）。'
                '權利金用當天收盤價，實際成交通常較差，所以先打折（滑價）再扣手續費。')
     c1, c2, c3, c4 = st.columns(4)
     topn = c1.selectbox('取因子前 N 名', [5, 10, 20, 50], index=1, key='opp_topn')
@@ -7360,6 +7632,11 @@ def summary_frame(results, extras_flags, K, live=None):
                                                 for v in (r['row'].get('sectorAbove20'), r['row'].get('sectorAbove60'))))
         rec['回後買上漲'] = '✅ 符合進場' if pb['allPass'] else f"❌ {pb['requiredPassed']}/{pb['requiredTotal']}"
         rec['型態確認'] = pt_icon + ' ' + ('、'.join(pnames) if pnames else '無')
+        _kb = kbar_info(b, e)   # 2026-12-15 講義第2章
+        rec['今日K棒'] = _kb['label']
+        rec['均線排列'] = MA_STACK_LABEL.get(_kb['flags'].get('maStack', 0), '')   # 2026-12-15 講義3-4
+        rec['🐇等待'] = wait_tags(b, e, pt)   # 2026-12-15 講義5-6 獵兔計畫
+        rec['⚠️K線警示'] = '；'.join(_kb['warn'] + _kb['note'])
         rec['⚡短線'] = short_hits(r['row'], rec.get('漲跌幅%'))   # 2026-12-14
         def _t(c, kind):
             bt = best_t(combo_stats(c, kind, K, live))
@@ -7444,7 +7721,7 @@ def summary_frame(results, extras_flags, K, live=None):
     # 欄位順序：股票、名稱之後依序放 股價、漲跌幅%、選股型命中、指定組合命中、型態確認；不顯示 評等、命中數、+DI/-DI/ADX/ADXR
     df = df.rename(columns={'收盤': '股價'}).drop(columns=['評等', '命中數', '+DI', '-DI', 'ADX', 'ADXR'], errors='ignore')
     mark_top(df)
-    front = ['類股', '股票', '名稱', '🏅標示', '股價', '漲跌幅%', '最高勝率%', '最高飆股率%', '飆股率筆數', '🎯回檔飆股', '命中類別數', '組合型態', '大盤適用', '選股型命中', '指定組合命中', '回測高勝率命中', '回測飆股命中', '型態確認', '⚡短線', '財報日']
+    front = ['類股', '股票', '名稱', '🏅標示', '股價', '漲跌幅%', '最高勝率%', '最高飆股率%', '飆股率筆數', '🎯回檔飆股', '命中類別數', '組合型態', '大盤適用', '選股型命中', '指定組合命中', '回測高勝率命中', '回測飆股命中', '型態確認', '今日K棒', '均線排列', '⚠️K線警示', '🐇等待', '⚡短線', '財報日']
     return df[[c for c in front if c in df.columns] + [c for c in df.columns if c not in front]]
 
 
@@ -8590,7 +8867,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-14b 📊 預估成長排行榜（分析師共識：今年／下年度／下一季）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-15d 講義11-2：⚠️連續急漲後高檔大量長紅（勿進場）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
