@@ -6126,6 +6126,254 @@ def optrisk_table(tickers, key, prices=None, days=30, workers=4):
     return pd.DataFrame(rows)
 
 
+# ════════════════════════════════════════════════════════════════════
+# 2026-12-17 🎯 選擇權隱含方向（整合 options_probability.py）
+#   用 Massive 選擇權快照重建「市場定價的股價機率分佈」（Breeden–Litzenberger，含 skew），算出 N 天後：
+#   最可能股價（密度峰值）、中位數、上漲機率、68% 區間；再和「同樣價平 IV、沒有偏斜」的對數常態比較 → 看市場偏多或偏空
+#   ⚠️ 風險中性機率＝市場定價（含避險溢價），不是真實世界的預測；偏斜回測效果弱（t≈1.6～1.9），只當參考
+# ════════════════════════════════════════════════════════════════════
+OPD_DAYS = 28          # 日曆日；約 20 個交易日
+OPD_TAIL_SIG = 1.5     # 比較 ±1.5σ 兩邊尾巴的機率
+OPD_TILT = 0.01        # 右尾比基準胖 ≥1pt＝偏多；左尾胖、且在這批裡防跌最強 1/4 且 ≤−2pt＝偏空
+
+
+class OpdSmile:
+    """單一到期日的 smile：總變異數 w(k)=IV²·T 對 k=ln(K/S) 做多項式擬合；翼端二階連續外插（同 options_probability.py）"""
+
+    def __init__(self, expiry, T, coef, k_min, k_max, n_points):
+        self.expiry, self.T, self.coef, self.k_min, self.k_max, self.n_points = expiry, T, coef, k_min, k_max, n_points
+        d = np.polyder(coef)
+        self.sL = float(np.clip(np.polyval(d, k_min), -1.0, 0.0))
+        self.sR = float(np.clip(np.polyval(d, k_max), 0.0, 1.0))
+        self.wL, self.wR = float(np.polyval(coef, k_min)), float(np.polyval(coef, k_max))
+        self.c2 = max(float(np.polyval(np.polyder(d), 0.0)) if len(coef) >= 3 else 0.0, 0.0)
+        L_ = lambda s: 0.0 if self.c2 <= 0 else min(max(1.0 - abs(s), 0.0) / self.c2, 0.5)   # noqa: E731
+        self.LL, self.LR = L_(self.sL), L_(self.sR)
+        self.atm_iv = float(self.iv(0.0))
+
+    def _tail(self, x, L):
+        return 0.0 * x if L <= 0 else self.c2 * L * L * (np.exp(-x / L) - 1 + x / L)
+
+    def w(self, k):
+        k = np.asarray(k, float)
+        w = np.polyval(self.coef, np.clip(k, self.k_min, self.k_max))
+        w = np.where(k < self.k_min, self.wL + self.sL * (k - self.k_min) + self._tail(np.maximum(self.k_min - k, 0), self.LL), w)
+        w = np.where(k > self.k_max, self.wR + self.sR * (k - self.k_max) + self._tail(np.maximum(k - self.k_max, 0), self.LR), w)
+        return np.maximum(w, (0.01 ** 2) * self.T)
+
+    def iv(self, k):
+        return np.clip(np.sqrt(self.w(k) / self.T), 0.01, 5.0)
+
+
+def opd_chain_df(chain, S, r, today, max_spread=0.5, min_oi=10):
+    """只留 OTM；有報價用中價（檢查價差），沒報價（Starter 方案）改用成交價／收盤價；IV 優先用 Massive 給的"""
+    rows = []
+    for o in chain:
+        d = o.get('details') or {}
+        q = o.get('last_quote') or {}
+        try:
+            K, exp, cp = float(d['strike_price']), dt.date.fromisoformat(d['expiration_date']), d['contract_type']
+        except Exception:  # noqa
+            continue
+        if (cp == 'call' and K < S) or (cp == 'put' and K > S):
+            continue
+        oi = o.get('open_interest')
+        if oi is not None and oi < min_oi:
+            continue
+        bid, ask = q.get('bid') or 0, q.get('ask') or 0
+        if bid > 0 and ask >= bid:
+            mid = (bid + ask) / 2
+            if (ask - bid) / mid > max_spread:
+                continue
+        else:
+            mid = (o.get('last_trade') or {}).get('price') or (o.get('day') or {}).get('close') or None
+        T = max((exp - today).days, 0.5) / 365.0
+        iv = o.get('implied_volatility')
+        if not iv or iv <= 0 or iv > 5:
+            iv = bs_iv(mid, S, K, T, cp, r) if mid else None
+        if iv:
+            rows.append(dict(expiry=exp, T=T, K=K, iv=float(iv), k=math.log(K / S)))
+    return pd.DataFrame(rows)
+
+
+def opd_fit(df, min_points=6):
+    smiles = []
+    for exp, g in df.groupby('expiry'):
+        T = g['T'].iloc[0]
+        atm = g.loc[g['k'].abs().idxmin(), 'iv']
+        g = g[g['k'].abs() <= 3 * atm * math.sqrt(T) + 0.05]
+        if len(g) < min_points:
+            continue
+        k, tv = g['k'].to_numpy(), (g['iv'] ** 2 * T).to_numpy()
+        wt = 1.0 / (1.0 + (k / (atm * math.sqrt(T))) ** 2)
+        deg = 2 if len(g) >= 8 else 1
+        coef = np.polyfit(k, tv, deg, w=wt)
+        res = tv - np.polyval(coef, k)
+        mad = np.median(np.abs(res - np.median(res))) + 1e-12
+        keep = np.abs(res) <= 3 * 1.4826 * mad
+        if min_points <= keep.sum() < len(k):
+            k, tv, wt = k[keep], tv[keep], wt[keep]
+            coef = np.polyfit(k, tv, deg, w=wt)
+        if deg == 2 and coef[0] < 0:
+            coef = np.polyfit(k, tv, 1, w=wt)
+        smiles.append(OpdSmile(exp, T, coef, float(k.min()), float(k.max()), len(k)))
+    return sorted(smiles, key=lambda s: s.T)
+
+
+def opd_iv_at(smiles, k, T):
+    k = np.asarray(k, float)
+    if T <= smiles[0].T:
+        return smiles[0].iv(k)
+    if T >= smiles[-1].T:
+        return smiles[-1].iv(k)
+    for a, b in zip(smiles[:-1], smiles[1:]):
+        if a.T <= T <= b.T:
+            wa, wb = a.iv(k) ** 2 * a.T, b.iv(k) ** 2 * b.T
+            return np.sqrt(np.maximum(wa + (wb - wa) * (T - a.T) / (b.T - a.T), 1e-8) / T)
+    return smiles[-1].iv(k)
+
+
+def opd_dist(smiles, S, T, r, n=1200):
+    """Breeden–Litzenberger：用擬合 IV 重建細格 call 價，二次微分得密度；回傳 K、sf=P(S_T>K)、pdf"""
+    sig0 = float(opd_iv_at(smiles, 0.0, T))
+    span = max(5 * sig0 * math.sqrt(T), 0.15)
+    K = S * np.exp(np.linspace(-span, span, n))
+    C = _bs_call_v(S, K, T, r, opd_iv_at(smiles, np.log(K / S), T))
+    pdf = np.clip(math.exp(r * T) * np.gradient(np.gradient(C, K), K), 0, None)
+    tail_lo = float(np.clip(1 + math.exp(r * T) * (C[1] - C[0]) / (K[1] - K[0]), 0, 1))
+    mass = np.concatenate([[0], np.cumsum(0.5 * (pdf[1:] + pdf[:-1]) * np.diff(K))])
+    body = mass[-1] if mass[-1] > 0 else 1.0
+    cdf = tail_lo + (1 - tail_lo) * mass / body if tail_lo < 1 else mass / body
+    return K, np.clip(1 - cdf, 0, 1), pdf * (1 - tail_lo) / body, sig0
+
+
+def opd_one(ticker, key, days=OPD_DAYS, r=OPT_R, S_hint=None, min_dte=3):
+    """回傳 N 天後市場隱含的：最可能股價、中位數、上漲機率、68%區間，和無偏斜基準比較的方向；失敗回 dict(err=...)"""
+    chain = optrisk_chain(ticker, key, days)
+    if not chain:
+        return dict(err='沒有選擇權')
+    S = next((float((o.get('underlying_asset') or {}).get('price')) for o in chain if (o.get('underlying_asset') or {}).get('price')), None) or S_hint
+    if not S:
+        try:
+            res = (pg_get(f'/v2/aggs/ticker/{ticker.upper()}/prev', {}, key).get('results') or [])
+            S = float(res[0]['c']) if res else None
+        except Exception:  # noqa
+            S = None
+    if not S:
+        return dict(err='取不到現價')
+    df = opd_chain_df(chain, S, r, dt.date.today())
+    if df.empty:
+        return dict(err='合約價差太大／未平倉太少／沒有 IV')
+    dte = (df['T'] * 365).round()
+    if (dte >= min_dte).any() and days >= min_dte:
+        df = df[dte >= min_dte]
+    smiles = opd_fit(df)
+    if not smiles:
+        return dict(err='每個到期日的可用合約都太少')
+    T = days / 365.0
+    K, sf, pdf, sig0 = opd_dist(smiles, S, T, r)
+    cdf = 1 - sf
+    qt = lambda q: float(np.interp(q, cdf, K))   # noqa: E731
+    pdf_s = np.convolve(pdf, np.ones(15) / 15, mode='same')     # 稍微平滑再找峰值，避免數值雜訊
+    mode = float(K[int(np.argmax(pdf_s))])
+    p_up = float(np.interp(S, K, sf))
+    # 無偏斜基準：同樣價平 IV 的對數常態（市場「沒有方向看法」時的樣子）
+    bs_med = S * math.exp((r - sig0 ** 2 / 2) * T)
+    bs_mode = S * math.exp((r - 1.5 * sig0 ** 2) * T)
+    bs_pup = float(_ncdf((r - sig0 ** 2 / 2) * T / (sig0 * math.sqrt(T))))
+    # 方向：比較「大漲 1σ」和「大跌 1σ」兩邊尾巴的機率（扣掉無偏斜基準本身的差）。
+    #   注意：選擇權常見的「賣權偏斜」會讓最可能股價、上漲機率反而偏高，但代價是左尾（大跌）更胖 → 市場其實在防跌，所以方向以兩邊尾巴判斷
+    a = OPD_TAIL_SIG * sig0 * math.sqrt(T)
+    up1 = float(np.interp(S * math.exp(a), K, sf))
+    dn1 = 1 - float(np.interp(S * math.exp(-a), K, sf))
+    m_, s_ = (r - sig0 ** 2 / 2) * T, sig0 * math.sqrt(T)
+    bs_up1 = 1 - float(_ncdf((a - m_) / s_))
+    bs_dn1 = float(_ncdf((-a - m_) / s_))
+    tilt = (up1 - dn1) - (bs_up1 - bs_dn1)
+    lab = '📈偏多（右尾較胖）' if tilt >= OPD_TILT else ('📉左尾較胖' if tilt <= -2 * OPD_TILT else '➖中性')
+    return dict(S=S, days=days, mode=mode, median=qt(0.5), lo=qt(0.16), hi=qt(0.84), p5=qt(0.05), p95=qt(0.95),
+                p_up=p_up, bs_pup=bs_pup, bs_mode=bs_mode, bs_med=bs_med, tilt=tilt, label=lab, iv=sig0,
+                up1=up1, dn1=dn1, bs_up1=bs_up1, bs_dn1=bs_dn1,
+                n=len(df), exps=len(smiles), K=K, pdf=pdf, sf=sf)
+
+
+def opd_table(tickers, key, days=OPD_DAYS, prices=None, workers=4):
+    from concurrent.futures import ThreadPoolExecutor
+    prices = prices or {}
+
+    def job(t):
+        try:
+            return t, opd_one(t, key, days, S_hint=prices.get(t))
+        except Exception as ex:  # noqa
+            return t, dict(err=str(ex)[:80])
+    with ThreadPoolExecutor(max_workers=workers) as ex_:
+        res = list(ex_.map(job, tickers))
+    ok = sorted(r['tilt'] for _, r in res if not r.get('err'))
+    cut = ok[int(len(ok) * 0.25)] if len(ok) >= 4 else -1
+    for _, r in res:
+        if not r.get('err') and r['tilt'] < OPD_TILT:
+            r['label'] = '📉偏空（防跌需求最高的1/4）' if r['tilt'] <= min(cut, -2 * OPD_TILT) else '➖中性'
+    rows = []
+    for t, r in res:
+        if r.get('err'):
+            rows.append({'股票': t, '市場方向': '— ' + r['err']})
+            continue
+        rows.append({'股票': t, '現價': round(r['S'], 2), '市場方向': r['label'],
+                     f'{days}天後最可能股價': round(r['mode'], 2), '最可能 vs 現價': f"{(r['mode'] / r['S'] - 1) * 100:+.1f}%",
+                     '中位數': round(r['median'], 2), '上漲機率': f"{r['p_up'] * 100:.0f}%",
+                     '大漲≥1.5σ機率': f"{r['up1'] * 100:.1f}%", '大跌≥1.5σ機率': f"{r['dn1'] * 100:.1f}%",
+                     '尾巴偏離(pt)': round(r['tilt'] * 100, 1),
+                     '68%區間': f"{r['lo']:,.1f}～{r['hi']:,.1f}", '90%區間': f"{r['p5']:,.1f}～{r['p95']:,.1f}",
+                     '價平IV%': round(r['iv'] * 100, 1), '合約數': r['n']})
+    return pd.DataFrame(rows), {t: r for t, r in res if not r.get('err')}
+
+
+def render_opt_direction(st, ss, K):
+    import plotly.graph_objects as go
+    st.markdown('### 🎯 選擇權隱含方向（市場定價的 N 天後股價分佈）')
+    st.caption('用選擇權報價反推「市場定價的股價機率分佈」（含偏斜），算出 N 天後最可能的股價、中位數、上漲機率。'
+               '注意：美股選擇權普遍「防跌的賣權比較貴」，這會讓最可能股價、上漲機率看起來偏高，但同時大跌的尾巴更胖——市場其實是在防跌。'
+               '所以「市場方向」改看兩邊尾巴：大漲 1.5σ 的機率 − 大跌 1.5σ 的機率，再扣掉「同樣波動、沒有偏斜」時的差（尾巴偏離）。'
+               '右尾比基準胖 ≥1pt＝📈偏多（少見，多半是投機買權需求）；左尾胖 ≤−2pt 且在這批裡防跌需求最高的 1/4＝📉偏空'
+               '（學術研究：防跌偏斜越陡，下個月報酬通常越差）；其他＝➖中性。'
+               '⚠️ 這是風險中性機率（含避險溢價），不是真實預測；之前回測偏斜效果弱（t≈1.6～1.9），只當參考、不改選股。')
+    key = (ss.get('polygon_key') or '').strip()
+    if not key:
+        st.info('請先在側欄填 Polygon（Massive）API Key（方案需含選擇權快照）。')
+        return
+    picks = ss.get('factor_pick_ids') or []
+    c1, c2 = st.columns([3, 1])
+    default = ', '.join(picks) if picks else 'NVDA, AAPL, MSFT'
+    txt = c1.text_input('代號（逗號分隔；預設帶入最近一次「每月因子選股」）', default, key='opd_tk')
+    days = c2.number_input('天數（日曆日）', 5, 180, OPD_DAYS, key='opd_days', help='28 個日曆日 ≈ 20 個交易日')
+    tks = list(dict.fromkeys(x.strip().upper() for x in txt.replace('，', ',').split(',') if x.strip()))
+    if st.button(f'🎯 計算 {len(tks)} 檔', key='opd_go', type='primary', disabled=not tks):
+        with st.spinner(f'抓 {len(tks)} 檔選擇權快照…（每檔約 2～10 次查詢）'):
+            tbl, det = opd_table(tks, key, int(days))
+        ss['_opd'] = dict(tbl=tbl, det=det, t=dt.datetime.now().strftime('%m/%d %H:%M'), days=int(days))
+    R = ss.get('_opd')
+    if not R:
+        return
+    st.caption(f"{R['t']} 計算，{R['days']} 個日曆日後")
+    st.dataframe(R['tbl'], hide_index=True, use_container_width=True)
+    if R['det']:
+        pick = st.selectbox('看單檔分佈圖', list(R['det']), key='opd_pick')
+        r = R['det'][pick]
+        m = (r['K'] > r['p5'] * 0.97) & (r['K'] < r['p95'] * 1.03)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=r['K'][m], y=r['pdf'][m], name='市場隱含機率密度', fill='tozeroy', line=dict(color='#4C78A8')))
+        fig.add_trace(go.Scatter(x=r['K'][m], y=r['sf'][m] * 100, name='P(股價 > K) %', yaxis='y2', line=dict(color='#E45756', dash='dot')))
+        for x, nm_, c in ((r['S'], '現價', 'gray'), (r['mode'], '最可能', '#F58518'), (r['median'], '中位數', '#54A24B'), (r['bs_mode'], '無偏斜基準峰值', '#B279A2')):
+            fig.add_vline(x=x, line_color=c, line_dash='dash', annotation_text=f'{nm_} {x:,.1f}')
+        fig.update_layout(height=420, margin=dict(t=30, b=30), xaxis_title=f"{r['days']} 天後股價",
+                          yaxis=dict(title='密度', showticklabels=False), yaxis2=dict(title='%', overlaying='y', side='right', range=[0, 100]),
+                          legend=dict(orientation='h', y=1.12))
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption(f"{pick}：最可能股價 {r['mode']:,.2f}（無偏斜基準 {r['bs_mode']:,.2f}）、上漲機率 {r['p_up'] * 100:.1f}%（基準 {r['bs_pup'] * 100:.1f}%）；"
+                   f"大漲≥1.5σ {r['up1'] * 100:.1f}%／大跌≥1.5σ {r['dn1'] * 100:.1f}%（基準 {r['bs_up1'] * 100:.1f}%／{r['bs_dn1'] * 100:.1f}%）→ 尾巴偏離 {r['tilt'] * 100:+.1f}pt、{r['label']}；"
+                   f"68% 區間 {r['lo']:,.1f}～{r['hi']:,.1f}；價平 IV {r['iv'] * 100:.1f}%；用了 {r['exps']} 個到期日、{r['n']} 個合約")
+
+
 def opt_factor_plan(files, topn, rb, years, notes=None):
     """2026-12-03 從上傳的美股回測檔算因子排名（半年動能＋低應計，各取百分位平均；排除追高組合不做）→ {股票: {換股日: 排名}}
     2026-12-03d：檔案缺欄位不再當掉 —— 沒有 rs6_1 的檔案略過；沒有 accr（回測沒勾 💎 財報品質）就只用半年動能，並在 notes 記錄"""
@@ -8867,7 +9115,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-15d 講義11-2：⚠️連續急漲後高檔大量長紅（勿進場）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-17 🎯 選擇權方向分頁（整合 options_probability：20天最可能股價、上漲機率 vs 無偏斜基準）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -9366,7 +9614,7 @@ def main():
                 ss['bt_loaded_name'] = None
                 det.caption(f"回測完成：{stt['saved']:,} 筆評估紀錄，失敗 {stt['failed']} 檔")
 
-    tab_batch, tab_track, tab_bt, tab_mp, tab_opt, tab_gr = st.tabs(['📋 批次分析', '📈 命中追蹤', '🔬 歷史回測', '🔮 大盤預測', '🧪 選擇權訊號', '📊 成長排行'])
+    tab_batch, tab_track, tab_bt, tab_mp, tab_opt, tab_opd, tab_gr = st.tabs(['📋 批次分析', '📈 命中追蹤', '🔬 歷史回測', '🔮 大盤預測', '🧪 選擇權訊號', '🎯 選擇權方向', '📊 成長排行'])
     with tab_batch:
         render_batch(st, ss, K)
     with tab_track:
@@ -9377,6 +9625,8 @@ def main():
         render_market_pred(st, ss, K)
     with tab_opt:
         render_options_bt(st, ss, K)
+    with tab_opd:
+        render_opt_direction(st, ss, K)
     with tab_gr:
         render_growth_rank(st, ss, K)
 
@@ -9502,6 +9752,7 @@ def render_batch(st, ss, K):
     _fp, _nac = factor_picks(_dff, regime=_reg, excl_weak=bool(ss.get('factor_weakx', FACTOR_WEAK_EXCL)),
                              univ=ss.get('factor_univ', FACTOR_UNIVS[0]))
     if _fp is not None and len(_fp):
+        ss['factor_pick_ids'] = [str(x) for x in _fp['股票']]   # 2026-12-17 給 🎯 選擇權方向 預設帶入
         with st.expander(f'📅 每月因子選股（半年動能＋應計比率低，前 {len(_fp)} 檔、等比、每月換一次）', expanded=True):
             st.markdown(f"**大盤狀態：{ {'正常': '🟢 正常', '急跌': '🔴 急跌', 'V反彈': '🟡 急跌後反彈期'}.get(_reg, _reg)}**（{_reginfo}）— "
                         + ('已套用 **F分數≥6** 門檻' if _fp.attrs.get('f_applied') else
