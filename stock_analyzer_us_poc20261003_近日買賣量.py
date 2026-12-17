@@ -5500,6 +5500,22 @@ def _pg_throttle():
         time.sleep(wait)
 
 
+_PG_SESS = {}
+
+
+def _pg_session():
+    """2026-12-17 每個執行緒共用一個連線（keep-alive），不用每次重新建立 HTTPS 連線（以前每次約多 0.3～1 秒）"""
+    import threading
+    tid = threading.get_ident()
+    s_ = _PG_SESS.get(tid)
+    if s_ is None:
+        s_ = requests.Session()
+        ad = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0)
+        s_.mount('https://', ad)
+        _PG_SESS[tid] = s_
+    return s_
+
+
 def pg_get(path, params, key, tries=6):
     """2026-12-02b：錯誤訊息講清楚原因（429＝超過每分鐘次數、401/403＝Key 或方案不含）；全部執行緒共用限速"""
     params = dict(params or {}, apiKey=key)
@@ -5510,7 +5526,7 @@ def pg_get(path, params, key, tries=6):
             _pg_throttle()
             _PG_STAT['calls'] += 1
             try:
-                r = requests.get(url, params=params, timeout=(10, 40))
+                r = _pg_session().get(url, params=params, timeout=(10, 40))
             except Exception as ex:  # noqa  連線問題 → 換另一個網址
                 last = RuntimeError(f'Polygon 連線失敗（{type(ex).__name__}）')
                 continue
@@ -5547,8 +5563,11 @@ def pg_contracts(under, as_of, exp_from, exp_to, k_lo, k_hi, key):
         tries += [dict(base, expired='true', as_of=as_of), dict(base, expired='true')]
     if exp_to >= today:    # 有還沒到期的
         tries += [dict(base, as_of=as_of), dict(base)]
-    seen, out = set(), []
+    seen, out, ok_ = set(), [], set()
     for p in tries:
+        grp = p.get('expired') == 'true'
+        if grp in ok_:   # 2026-12-17 同一類（已到期／未到期）已經查到就不再用備用查法重查
+            continue
         j = pg_get('/v3/reference/options/contracts', p, key)
         got = []
         for _ in range(10):
@@ -5562,8 +5581,8 @@ def pg_contracts(under, as_of, exp_from, exp_to, k_lo, k_hi, key):
             if t and t not in seen and c.get('strike_price') and c.get('expiration_date') and c.get('contract_type') in ('call', 'put'):
                 seen.add(t)
                 out.append(dict(t=t, k=float(c['strike_price']), exp=c['expiration_date'], typ=c['contract_type']))
-        if got and p.get('expired') == 'true' and 'as_of' in p:
-            tries = [x for x in tries if not (x.get('expired') == 'true' and 'as_of' not in x)]   # 已成功就不用再查一次
+        if got:
+            ok_.add(grp)
     return out
 
 
@@ -6594,7 +6613,7 @@ def render_options_bt(st, ss, K):
     src = c1.selectbox('股票池', ['自訂代號', 'Nasdaq-100', 'SOX半導體', 'S&P 500', '因子選股前N名（上傳美股回測檔）'], key='opt_univ')
     years = c2.selectbox('回測年數', [1, 2, 3, 4], index=1, key='opt_years', help='不能超過你方案的歷史長度')
     step = c3.selectbox('每幾個交易日取樣一次', [5, 10, 20], index=0, key='opt_step')
-    workers = c4.number_input('平行數', 1, 16, 6, 1, key='opt_workers')
+    workers = c4.number_input('平行數', 1, 24, 12, 1, key='opt_workers', help='選擇權回測主要卡在網路等待，付費方案建議 12～16')
     _PG_RATE['per_min'] = 0   # 2026-12-10d 取消免費 Basic 選項：只支援付費方案（不限次數）
     only_plan = None
     if src.startswith('因子選股'):
@@ -9115,7 +9134,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-17 🎯 選擇權方向分頁（整合 options_probability：20天最可能股價、上漲機率 vs 無偏斜基準）'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-17b 選擇權回測加速：共用連線、合約查到就停、平行數預設12'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
