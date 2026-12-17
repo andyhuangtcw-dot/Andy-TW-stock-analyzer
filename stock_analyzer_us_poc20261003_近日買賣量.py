@@ -6717,9 +6717,6 @@ def render_options_bt(st, ss, K):
         n_ok = 0
         _PG_STAT.update(calls=0, w429=0, t0=time.time(), cur={})
         hb = st.empty()   # 2026-12-10e 每 2 秒更新：Polygon 呼叫次數／速度、429 等待、每檔進行到第幾個取樣日
-        seg_eff = max(int(seg_n), int(workers))   # 每段檔數小於平行數時，平行數用不到 → 至少一段放平行數那麼多檔
-        if seg_eff > int(seg_n):
-            st.caption(f'每段檔數 {int(seg_n)} 小於平行數 {int(workers)}，這次改成每段 {seg_eff} 檔，平行才有作用')
 
         def _hb():
             el = max(time.time() - _PG_STAT['t0'], 1)
@@ -6727,44 +6724,46 @@ def render_options_bt(st, ss, K):
             hb.caption(f"⏱️ {el / 60:.1f} 分｜Polygon 已呼叫 {_PG_STAT['calls']:,} 次（每分鐘 {_PG_STAT['calls'] / el * 60:.0f} 次）"
                        + (f"｜⚠️ 被限速等待 {_PG_STAT['w429']} 次（每分鐘次數不夠，可能是免費 Key）" if _PG_STAT['w429'] else '')
                        + (f"｜進行中（取樣日）：{cur}" if cur else ''))
-        for b0 in range(0, len(todo), seg_eff):
-            batch = todo[b0:b0 + seg_eff]
-            with ThreadPoolExecutor(max_workers=int(workers)) as ex_:
-                pend = {ex_.submit(job, s) for s in batch}
-                _done_f = []
-                while pend:
-                    fin, pend = wait(pend, timeout=2, return_when=FIRST_COMPLETED)
-                    _hb()
-                    _done_f = list(fin)
-                    for f in _done_f:
-                        s_, r, e = f.result()
-                        recs += r
-                        n_ok += 1
-                        if e:
-                            errs.append(f'{s_}：{e}')
-                        elif not stop['fatal']:
-                            done.add(s_)
-                        prog.progress(n_ok / max(1, len(todo)), text=f'🧪 已處理 {n_ok}/{len(todo)} 檔（最新：{s_}，{len(r)} 筆）　這次共取得 {len(recs):,} 筆')
-                        # 2026-12-11b 每完成 1 檔就存進度（原本要等整段跑完，段內最慢的那檔沒完成前進度都不會更新）
-                        if not e:
-                            try:
-                                _allf = pd.concat([old, pd.DataFrame(recs)], ignore_index=True) if recs else old
-                                _data = opt_ckpt_save(_allf, done, dict(years=years, step=int(step), univ=len(univ)))
-                                dl_button_js(dl_box, _data, f'選擇權訊號進度_{len(done)}of{len(univ)}_{dt.date.today()}.csv.gz',
-                                             f'💾 下載進度檔（{len(done)}/{len(univ)} 檔、{len(_allf):,} 筆，{(dt.datetime.utcnow() + dt.timedelta(hours=8)):%H:%M} 存）')
-                            except Exception:  # noqa
-                                pass
-                        _sk = '、'.join(f"{k} {v} {'次' if '429' in k else '天'}" for k, v in _OPT_SKIP.items())
-                        live.caption(f"狀態：{_sk or '正常'}　｜　失敗 {len(errs)} 檔" + (f"（最新：{errs[-1]}）" if errs else '')
-                                     + ('　｜　⛔ ' + stop['fatal'] if stop['fatal'] else ''))
-            # 每段結束：存伺服器＋更新下載按鈕
-            allf = pd.concat([old, pd.DataFrame(recs)], ignore_index=True) if recs else old
-            data = opt_ckpt_save(allf, done, dict(years=years, step=int(step), univ=len(univ)))
-            dl_button_js(dl_box, data, f'選擇權訊號進度_{len(done)}of{len(univ)}_{dt.date.today()}.csv.gz',
-                         f'💾 下載進度檔（{len(done)}/{len(univ)} 檔、{len(allf):,} 筆，{len(data) / 1e6:.1f} MB）')
-            _hb()
-            if stop['fatal']:
-                break
+        # 2026-12-17c 不再「一段跑完才開下一段」：全部丟進同一個執行緒池，誰做完就補下一檔，平行數一直是滿的
+        #   （以前同一段裡最慢那檔沒完成前，其他執行緒都在閒置 → 實際只剩 2～3 檔在跑）；進度每完成一檔、最多每 20 秒存一次
+        _last_save = [0.0]
+
+        def _save(force=False):
+            if not force and time.time() - _last_save[0] < 20:
+                return
+            _last_save[0] = time.time()
+            try:
+                _allf = pd.concat([old, pd.DataFrame(recs)], ignore_index=True) if recs else old
+                _data = opt_ckpt_save(_allf, done, dict(years=years, step=int(step), univ=len(univ)))
+                dl_button_js(dl_box, _data, f'選擇權訊號進度_{len(done)}of{len(univ)}_{dt.date.today()}.csv.gz',
+                             f'💾 下載進度檔（{len(done)}/{len(univ)} 檔、{len(_allf):,} 筆，{(dt.datetime.utcnow() + dt.timedelta(hours=8)):%H:%M} 存）')
+            except Exception:  # noqa
+                pass
+        with ThreadPoolExecutor(max_workers=int(workers)) as ex_:
+            pend = {ex_.submit(job, s) for s in todo}
+            while pend:
+                fin, pend = wait(pend, timeout=2, return_when=FIRST_COMPLETED)
+                _hb()
+                for f in fin:
+                    s_, r, e = f.result()
+                    recs += r
+                    n_ok += 1
+                    if e:
+                        errs.append(f'{s_}：{e}')
+                    elif not stop['fatal']:
+                        done.add(s_)
+                    prog.progress(n_ok / max(1, len(todo)), text=f'🧪 已處理 {n_ok}/{len(todo)} 檔（最新：{s_}，{len(r)} 筆）　這次共取得 {len(recs):,} 筆')
+                    _sk = '、'.join(f"{k} {v} {'次' if '429' in k else '天'}" for k, v in _OPT_SKIP.items())
+                    live.caption(f"狀態：{_sk or '正常'}　｜　失敗 {len(errs)} 檔" + (f"（最新：{errs[-1]}）" if errs else '')
+                                 + ('　｜　⛔ ' + stop['fatal'] if stop['fatal'] else ''))
+                if fin:
+                    _save()
+                if stop['fatal']:
+                    for f in pend:
+                        f.cancel()
+                    break
+        _save(force=True)
+        _hb()
         if stop['fatal']:
             st.error('❌ ' + stop['fatal'] + '（已完成的部分有存進度，修正後勾「接續」再按開始）')
         if _OPT_SKIP.get('超過方案歷史範圍'):
@@ -9134,7 +9133,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-17b 選擇權回測加速：共用連線、合約查到就停、平行數預設12'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-17c 選擇權回測加速：執行緒池不再分段等待（平行數一直滿載）、共用連線'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
