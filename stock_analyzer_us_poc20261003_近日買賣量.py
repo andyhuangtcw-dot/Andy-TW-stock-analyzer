@@ -7244,6 +7244,7 @@ def mark_star(main, k=STAR_N):
 
 FACTOR_N = 20
 FACTOR_F_MIN = 6   # 2026-11-22 只從 F 分數≥6 的股票選；大盤「急跌」或「V型反彈」時暫停（見 market_regime）
+FACTOR_RS6_CAP = 150   # 2026-12-18 排除「半年動能（6-1月勝大盤）>150pp」的過熱股、往下遞補：十年回測 前10 36.1→37.8%（回撤 −35.5→−33.4%）、前5 39.0→41.8%、前3 47.7→51.3%，Sharpe 都 +0.1；2022–26 改善最多（前10 20.6→25.7%），成本 0.3% 仍成立。漲>200pp 的股票之後20日超額幾乎每年都是負的（WOLF、QMCO 這類）
 FACTOR_SEC_CAP = 5   # 2026-11-22 同類股（FMP sector）最多5檔：十年回測 28.2→28.5%、43.4→44.6%、23.2→24.4%，回撤持平或略淺；2026/10～11 軟體股崩跌時回撤少約2pp   # 2026-11-20 美股每月因子選股：檔數
 
 
@@ -7756,6 +7757,11 @@ def factor_picks(df, n=FACTOR_N, regime='正常', excl_weak=FACTOR_WEAK_EXCL, un
             d.attrs['f_applied'] = True
     if '_chase' in d.columns:   # 2026-11-20 排除追高擁擠組合（S2／W42／S7）
         d = d[~d['_chase'].fillna(False).astype(bool)]
+    d.attrs['hot_n'] = 0
+    if FACTOR_RS6_CAP:   # 2026-12-18 排除半年動能過熱（>150pp）
+        _hot = pd.to_numeric(d['半年動能(勝大盤pp)'], errors='coerce') > FACTOR_RS6_CAP
+        d.attrs['hot_n'] = int(_hot.sum())
+        d = d[~_hot]
     d.attrs['weak_n'] = 0
     if excl_weak:   # 2026-12-08 排除近高點／低Beta／平淡
         _wm = factor_weak_mask(d)
@@ -7770,9 +7776,9 @@ def factor_picks(df, n=FACTOR_N, regime='正常', excl_weak=FACTOR_WEAK_EXCL, un
             _cnt[_sv] = _cnt.get(_sv, 0) + 1
             _keep.append(_i)
         d = d.loc[_keep]
-    _fa, _wn = d.attrs.get('f_applied', False), d.attrs.get('weak_n', 0)
+    _fa, _wn, _hn = d.attrs.get('f_applied', False), d.attrs.get('weak_n', 0), d.attrs.get('hot_n', 0)
     d = d.head(n)
-    d.attrs['f_applied'], d.attrs['weak_n'] = _fa, _wn
+    d.attrs['f_applied'], d.attrs['weak_n'], d.attrs['hot_n'] = _fa, _wn, _hn
     d['權重%'] = round(100 / max(len(d), 1), 1)
     d.insert(0, '排名', range(1, len(d) + 1))
     return d, n_ac
@@ -9133,7 +9139,7 @@ def parse_stocks(txt):
     return [s.strip().upper() for s in re.split(r'[\n,，、\s]+', txt or '') if s.strip()]
 
 
-APP_VERSION = '2026-12-17c 選擇權回測加速：執行緒池不再分段等待（平行數一直滿載）、共用連線'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
+APP_VERSION = '2026-12-18 因子選股排除半年動能過熱（勝大盤>150pp）、往下遞補'   # 部署後看側欄這行，確認 Streamlit 跑的是新版
 
 CSS = """
 <style>
@@ -9785,6 +9791,8 @@ def render_batch(st, ss, K):
             if (_fp['⚠️高風險'] == '⚠️').any():
                 st.caption(f"⚠️高風險＝回撤大又報酬差的組合（樂透股＋高Beta、高Beta＋中期弱勢、強於大盤≥10%＋現金流為負、現金流為負＋跳空、高波動＋高Beta），"
                            f"這次有 {(_fp['⚠️高風險'] == '⚠️').sum()} 檔。19 段回測：權重減半回撤平均只少 0.6pp、不買少 1.1pp，效果小，僅供參考（可考慮該檔權重減半）。")
+            if _fp.attrs.get('hot_n'):   # 2026-12-18
+                st.caption(f"🔥 已排除 {_fp.attrs['hot_n']} 檔半年動能過熱（6-1月勝大盤 >{FACTOR_RS6_CAP}pp）的股票、由下一名遞補。十年回測：這類股票之後20日幾乎每年都輸大盤，排除後前10 年化 36.1→37.8%、回撤 −35.5→−33.4%。")
             if _fp.attrs.get('weak_n'):
                 st.caption(f"🧹 已排除 {_fp.attrs['weak_n']} 檔近高點／低Beta／平淡的股票。注意：因子股本來就約一半會跌（賺錢靠少數大漲股），排除後下跌比例差不多，改善的是平均報酬。")
             st.markdown(risk_lights_text(ss.get('_risk_lights')))
